@@ -1,3 +1,4 @@
+# TODO: Read every line
 # Bound rows: linear constraints on the shared noise symbols, collected during one propagation.
 #
 # All zonotopes of one propagation are affine functions of the same noise symbols ε ∈ [-1, 1]^m. Generator blocks
@@ -20,9 +21,10 @@
 """
     BoundRow(Z, terms, rhs)
 
-The linear constraint Σ coefficient · variable ≤ rhs on the input `Z` of a ReLU layer. `terms` holds
-(variable, neuron, coefficient) with variable 1 = Z₁, 2 = Z₂, 3 = ∂Z. `Z` is a reference to the live zonotope
-(not a copy): if a caller rescales the noise symbols of the live zonotopes, the row stays correct.
+The linear constraint Σ coefficient · variable ≤ rhs on the input `Z` of a ReLU layer.
+
+`terms` holds (variable, neuron, coefficient) with variable 1 = Z₁, 2 = Z₂, 3 = ∂Z.
+`Z` is a reference to the zonotope (not a copy!)
 """
 struct BoundRow
     Z::DiffZonotope
@@ -32,12 +34,20 @@ end
 
 bound_row_variable(Z::DiffZonotope, v::Int) = v == 1 ? Z.Z₁ : v == 2 ? Z.Z₂ : Z.∂Z
 
-"""Column offset of each generator block id over the zonotopes `Zs`, and the total number of noise symbols."""
-function noise_layout(Zs)
+"""
+Given a list of zonotopes over the same generator block IDs,
+compute the column offset of each generator block ID and the total number of noise symbols.
+"""
+function generator_layout(Zs)
     width = Dict{Int,Int}()
-    for Z in Zs, (b, id) in enumerate(Z.generator_ids)
-        width[id] = max(get(width, id, 0), size(Z.Gs[b], 2))
+    # Collect maximal width of generator blocks over all zonotopes in the list.
+    for Z in Zs
+        for (b, id) in enumerate(Z.generator_ids)
+            width[id] = max(get(width, id, 0), size(Z.Gs[b], 2))
+        end
     end
+    # Compute offsets as prefix sum over the widths
+    # m stores the total number of generator symbols (columns) in the layout.
     offset = Dict{Int,Int}()
     m = 0
     for id in sort(collect(keys(width)))
@@ -47,12 +57,18 @@ function noise_layout(Zs)
     return offset, m
 end
 
-"""Row j of zonotope Z as (c, g) over the layout `offset`, `m`."""
+"""
+Given a zonotope Z, a row index j, an offset layout (mapping generator block IDs to column offsets) and the total number of columns m:
+Return
+- the row's center (first component)
+- the row's generator coefficients (second component) as a vector of length m, where each generator block's coefficients are placed according to the offset layout.
+"""
 function noise_row(Z::Zonotope, j::Int, offset, m::Int)
     g = zeros(m)
     for (b, id) in enumerate(Z.generator_ids)
-        G = Z.Gs[b]
-        o = offset[id]
+        G = Z.Gs[b] # get block
+        o = offset[id] # get offset
+        # fill coefficients in slice of g
         @inbounds for col in 1:size(G, 2)
             g[o + col] += G[j, col]
         end
@@ -60,12 +76,18 @@ function noise_row(Z::Zonotope, j::Int, offset, m::Int)
     return Z.c[j], g
 end
 
-"""The row as a·ε ≤ β over the layout `offset`, `m`."""
+"""
+Sum[term] term.coef * Z[term.var][term.neuron] <= rhs
+Returns:
+- Coefficients aligned with offset layout of generator blocks (first component)
+- Right-hand side adjusted by sum of centers from zonotopes (second component)
+"""
 function row_vector(r::BoundRow, offset, m::Int)
     a = zeros(m)
     c = 0.0
     for (v, j, coef) in r.terms
-        cj, gj = noise_row(bound_row_variable(r.Z, v), j, offset, m)
+        curZ = bound_row_variable(r.Z, v)
+        cj, gj = noise_row(curZ, j, offset, m)
         c += coef * cj
         a .+= coef .* gj
     end
@@ -75,49 +97,89 @@ end
 """
     dual_one_row(g, a, β)
 
-min over λ ≥ 0 of ‖g − λa‖₁ + λβ. The function is convex and piecewise linear in λ, with break points g_i / a_i.
-The slope at λ = 0 is β − Σ sign(g_i) a_i (for a_i ≠ 0, with sign(0) = −sign(a_i)). Each break point with
-g_i / a_i > 0 adds 2|a_i| to the slope. Walk the sorted break points until the slope is not negative.
+min over λ ≥ 0 of ‖g − λa‖₁ + λβ.
+Written out, the function can be stated as follows:
+    sum[i] |g[i] - λ a[i]| + λ β
+- The function is obviously piece-wise linear.
+- Since |⋅| is convex, linear functions are convex and their summation and composition is convex,
+the overall function is convex in λ.
+- The function has break points at λ = g[i] / a[i] (since then one of the absolute values switches from positive to negative).
+- The slope at λ=0 is  
+        β - sum[i] sign(g[i])⋅a[i] with sign(0) = −sign(a[i])
+  (the inner term reduces to g[i] and we apply the chain rule)
+- We are looking for the minimum of the function, which is either at λ=0 (if the slope is non-negative) or at a break point where the slope switches from negative to non-negative.
+- A break point for a[i] increases the slope by 2|a[i]| (switching from -|a[i]| to +|a[i]|).
+We walk the sorted break points until the slope is not negative.
 """
 function dual_one_row(g::Vector{Float64}, a::Vector{Float64}, β::Float64)
     base = sum(abs, g)
-    isfinite(β) || return base
+    if !isfinite(β)
+        # degenerate case: constraint is inactive, so λ = 0 is optimal
+        # ensure β is positive infinity
+        @assert β > 0
+        return base
+    end
     slope = β
     breaks = Tuple{Float64,Float64}[]
     for i in eachindex(a)
         ai = a[i]
-        ai == 0.0 && continue
+        if ai == 0.0
+            # No break point
+            continue
+        end
         l = g[i] / ai
         if l > 0
+            # Break point is above λ=0, so it will change the slope at some point.
+            # l>0 so g and a have same sign:
+            # a[i]·sign(g[i]) = |a[i]|
             slope -= abs(ai)
             push!(breaks, (l, abs(ai)))
         else
+            # Break point is at or below λ=0, so it will not change the slope at any λ≥0 and we can modify the slope accordingly.
             slope += abs(ai)
         end
     end
-    slope >= 0 && return base            # λ = 0 is optimal: the row does not help
+    if slope >= 0
+        # λ = 0 is optimal: the row does not help
+        return base
+    end
     sort!(breaks; by=first)
     λ = 0.0
     for (l, w) in breaks
         λ = l
         slope += 2w
-        slope >= 0 && break
+        if slope >= 0
+            break
+        end
     end
-    return min(base, sum(abs, g .- λ .* a) + λ * β)
+    if slope < 0
+        # λ = ∞ is optimal: the row is unbounded and the bound is -∞
+        return -Inf
+    else
+        return min(base, sum(abs, g .- λ .* a) + λ * β)
+    end
 end
 
-"""Set an uninitialised cache to the fresh bounds of `Zin`; intersect an initialised one with them."""
+"""
+Set an uninitialised cache to the fresh bounds of `Zin`;
+intersect an initialised one with them.
+"""
 function intersect_with_fresh!(bc::BoundsCache, Zin::DiffZonotope)
-    b₁ = zono_bounds(Zin.Z₁); b₂ = zono_bounds(Zin.Z₂); ∂b = zono_bounds(Zin.∂Z)
+    b₁ = zono_bounds(Zin.Z₁)
+    b₂ = zono_bounds(Zin.Z₂)
+    ∂b = zono_bounds(Zin.∂Z)
     if !bc.initialized
         bc.lower₁ = b₁[:, 1]; bc.upper₁ = b₁[:, 2]
         bc.lower₂ = b₂[:, 1]; bc.upper₂ = b₂[:, 2]
         bc.∂lower = ∂b[:, 1]; bc.∂upper = ∂b[:, 2]
         bc.initialized = true
     else
-        bc.lower₁ .= max.(bc.lower₁, b₁[:, 1]); bc.upper₁ .= min.(bc.upper₁, b₁[:, 2])
-        bc.lower₂ .= max.(bc.lower₂, b₂[:, 1]); bc.upper₂ .= min.(bc.upper₂, b₂[:, 2])
-        bc.∂lower .= max.(bc.∂lower, ∂b[:, 1]); bc.∂upper .= min.(bc.∂upper, ∂b[:, 2])
+        bc.lower₁ .= max.(bc.lower₁, b₁[:, 1])
+        bc.upper₁ .= min.(bc.upper₁, b₁[:, 2])
+        bc.lower₂ .= max.(bc.lower₂, b₂[:, 1])
+        bc.upper₂ .= min.(bc.upper₂, b₂[:, 2])
+        bc.∂lower .= max.(bc.∂lower, ∂b[:, 1])
+        bc.∂upper .= min.(bc.∂upper, ∂b[:, 2])
     end
 end
 
@@ -125,31 +187,77 @@ end
     dual_tighten!(bc, Zin, rows)
 
 Tighten the cached Z₁, Z₂ and ∂Z bounds of the ReLU layer with input `Zin` with each row of `rows` (one row at a
-time, the best row per bound). The cache is first intersected with the fresh bounds of `Zin`. The results are
-rounded outward.
+time, the best row per bound). The cache is first intersected with the fresh bounds of `Zin`.
+
+Returns true if the bounds are feasible, false if they are infeasible.
+If false is returned, the cache may only be partially tightened.
 """
 function dual_tighten!(bc::BoundsCache, Zin::DiffZonotope, rows::Vector{BoundRow})
+    # Compute tightest bounds
     intersect_with_fresh!(bc, Zin)
-    isempty(rows) && return
+    if isempty(rows)
+        return true
+    end
+    # Collect zonotopes referenced by linear constraints
     Zs = Zonotope[Zin.Z₁, Zin.Z₂, Zin.∂Z]
     for r in rows
         append!(Zs, (r.Z.Z₁, r.Z.Z₂, r.Z.∂Z))
     end
-    offset, m = noise_layout(Zs)
+    # Compute layout of generator blocks over all zonotopes
+    offset, m = generator_layout(Zs)
     vecs = [row_vector(r, offset, m) for r in rows]
-    for (Z, lo, hi) in ((Zin.Z₁, bc.lower₁, bc.upper₁), (Zin.Z₂, bc.lower₂, bc.upper₂), (Zin.∂Z, bc.∂lower, bc.∂upper))
-        for j in eachindex(lo)
+    # Compute bounds for all zonotopes
+    for (Z, lo, hi) in (
+        (Zin.Z₁, bc.lower₁, bc.upper₁),
+        (Zin.Z₂, bc.lower₂, bc.upper₂),
+        (Zin.∂Z, bc.∂lower, bc.∂upper))
+        for j in eachindex(lo) # For each row
             c, g = noise_row(Z, j, offset, m)
             ng = .-g
             ub = Inf; lb = -Inf
             for (a, β) in vecs
+                # Constraint α⋅ϵ ≤ β
+                # Upper bound max g⋅ϵ + c subject to α⋅ϵ ≤ β
+                # For any λ ≥ 0:
+                #   g⋅ϵ + c = g⋅ϵ + c + λ(α⋅ϵ) - λ(α⋅ϵ)
+                # = (g - λ α)⋅ϵ + c + λ(α⋅ϵ)
+                # ≤ (g - λ α)⋅ϵ + c + λ β (due to constraint)
+                # ≤ ‖g - λ α‖₁ + c + λ β (due to box)
+                # = c + ‖g - λ α‖₁ + λ β
+                # The best λ ≥ 0 is found by dual_one_row.
+                # Any λ is valid so we are seeking to minimize ‖g - λ α‖₁ + λ β to get
+                # the tightest upper bound.
                 ub = min(ub, c + dual_one_row(g, a, β))
+                # Constraint α⋅ϵ ≤ β
+                # Lower bound min g⋅ϵ + c subject to α⋅ϵ ≤ β
+                # Rephrase as - max -g⋅ϵ - c subject to α⋅ϵ ≤ β
+                # For any λ ≥ 0:
+                #   -g⋅ϵ - c = -g⋅ϵ - c + λ(α⋅ϵ) - λ(α⋅ϵ)
+                # = (-g - λ α)⋅ϵ - c + λ(α⋅ϵ)
+                # ≤ (-g - λ α)⋅ϵ - c + λ β (due to constraint)
+                # ≤ ‖-g - λ α‖₁ - c + λ β (due to box)
+                # = -c + ‖-g - λ α‖₁ + λ β
+                # Inverting the sign gives
+                # c - (‖-g - λ α‖₁ + λ β)
+                # The best λ ≥ 0 is found by dual_one_row.
                 lb = max(lb, c - dual_one_row(ng, a, β))
             end
-            isfinite(ub) && (hi[j] = min(hi[j], nextfloat(ub + 1e-12 * abs(ub))))
-            isfinite(lb) && (lo[j] = max(lo[j], prevfloat(lb - 1e-12 * abs(lb))))
+            # We now have two valid upper bounds
+            # -> Choose the tighter one
+            if isfinite(ub)
+                # hi[j] = min(hi[j], ub)
+                hi[j] = min(hi[j], nextfloat(ub + 1e-12 * abs(ub)))
+            end
+            if isfinite(lb)
+                # lo[j] = max(lo[j], lb)
+                lo[j] = max(lo[j], prevfloat(lb - 1e-12 * abs(lb)))
+            end
+            if lo[j] > hi[j]
+                return false
+            end
         end
     end
+    return true
 end
 
 """
@@ -169,7 +277,7 @@ function infeasible_rows(rows::Vector{BoundRow}; rtol::Float64=1e-9)
     for r in rows
         append!(Zs, (r.Z.Z₁, r.Z.Z₂, r.Z.∂Z))
     end
-    offset, m = noise_layout(Zs)
+    offset, m = generator_layout(Zs)
     vecs = [row_vector(r, offset, m) for r in rows]
     margin(a, β) = rtol * (1 + abs(β) + sum(abs, a))
     for (i, (a, β)) in enumerate(vecs)

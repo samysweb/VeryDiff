@@ -31,13 +31,7 @@ function init_layer_dense_z1_z2(output_dim :: Int, input_zono :: DiffZonotope, i
     return Z₁, Z₂
 end
 
-function get_selectors(bounds₁, bounds₂, ∂bounds)
-    lower₁ = @view bounds₁[:,1]
-    upper₁ = @view bounds₁[:,2]
-    lower₂ = @view bounds₂[:,1]
-    upper₂ = @view bounds₂[:,2]
-    ∂lower = @view ∂bounds[:,1]
-    ∂upper = @view ∂bounds[:,2]
+function get_selectors(lower₁, upper₁, lower₂, upper₂, ∂lower, ∂upper)
 
     dim = length(lower₁)
 
@@ -91,8 +85,13 @@ Move rows that are in a one-sided case (any_neg, neg_any, any_pos, pos_any) but 
 function one_sided_diff_fallback!(any_neg, neg_any, any_pos, pos_any, any_any, fresh_any_any)
     moved = 0
     for i in eachindex(any_any)
-        (fresh_any_any[i] && (any_neg[i] || neg_any[i] || any_pos[i] || pos_any[i])) || continue
-        any_neg[i] = false; neg_any[i] = false; any_pos[i] = false; pos_any[i] = false
+        if !fresh_any_any[i] || !(any_neg[i] || neg_any[i] || any_pos[i] || pos_any[i])
+            continue
+        end
+        any_neg[i] = false;
+        neg_any[i] = false;
+        any_pos[i] = false;
+        pos_any[i] = false
         any_any[i] = true
         moved += 1
     end
@@ -102,33 +101,51 @@ end
 """
     narrower_d_based(Zin, lower₁, upper₁, lower₂, upper₂, ∂lower, ∂upper, any_neg, neg_any, any_pos, pos_any)
 
-For each unit in a one-sided case: true if the d-based relaxation (the any_any case) gives a ∂ output row with a
-smaller radius than the one-sided relaxation. The radii (λ = u/(u−l), α = 1 − λ, μ = −l·u / (2(u − l)) for the
-crossing network; g = generator row of the input):
+For each unit in a one-sided case: true if the difference-based relaxation
+(i.e. the any_any case) yields a ∂ output row with a smaller radius
+than the one-sided relaxation.
+
+Define
+    λ = u / (u - l), α = 1 - λ, μ = -l * u / (2(u - l))
+
+Then the radii of the relaxations are as follows:
     any_neg:  λ₁‖g_z1‖₁ + μ₁            (∂ = relaxed ReLU(z1))
     neg_any:  λ₂‖g_z2‖₁ + μ₂            (∂ = −relaxed ReLU(z2))
-    any_pos:  ‖g_d − α₁ g_z1‖₁ + μ₁     (∂ = d + relaxed ReLU(z1) − z1)
-    pos_any:  ‖g_d + α₂ g_z2‖₁ + μ₂     (∂ = d − relaxed ReLU(z2) + z2)
+    any_pos:  ‖g_d − α₁ g_z1‖₁ + μ₁     (∂ = diff + relaxed ReLU(z1) − z1)
+    pos_any:  ‖g_d + α₂ g_z2‖₁ + μ₂     (∂ = diff − relaxed ReLU(z2) + z2)
     d-based:  ∂λ‖g_d‖₁ + ∂μ
-Both relaxations are sound for any sound bounds; this only chooses the tighter one.
+
+Both relaxations are sound so this chooses the tighter one.
 """
 function narrower_d_based(Zin, lower₁, upper₁, lower₂, upper₂, ∂lower, ∂upper, any_neg, neg_any, any_pos, pos_any)
     mask = falses(length(any_neg))
     candidates = findall(any_neg .| neg_any .| any_pos .| pos_any)
-    isempty(candidates) && return mask
-    offset, m = noise_layout(Zonotope[Zin.Z₁, Zin.Z₂, Zin.∂Z])
+    if isempty(candidates)
+        return mask # no candidates to change
+    end
+    offset, m = generator_layout(Zonotope[Zin.Z₁, Zin.Z₂, Zin.∂Z])
     for j in candidates
         _, gd = noise_row(Zin.∂Z, j, offset, m)
         r_d = ∂λ(∂lower[j], ∂upper[j]) * sum(abs, gd) + ∂μ(∂lower[j], ∂upper[j])
         if any_neg[j] || any_pos[j]
-            _, g = noise_row(Zin.Z₁, j, offset, m); l = lower₁[j]; u = upper₁[j]
+            # Get first NN row
+            _, g = noise_row(Zin.Z₁, j, offset, m)
+            l = lower₁[j]
+            u = upper₁[j]
         else
+            # Since it's a candidate, it must now be neg_any or pos_any
+            # Get second NN row
             _, g = noise_row(Zin.Z₂, j, offset, m); l = lower₂[j]; u = upper₂[j]
         end
         λ = u / (u - l)
-        r_one = any_neg[j] || neg_any[j] ? λ * sum(abs, g) + μ(l, u) :
-                any_pos[j] ? sum(abs, gd .- (1 - λ) .* g) + μ(l, u) :
-                             sum(abs, gd .+ (1 - λ) .* g) + μ(l, u)
+        r_one = 0.0
+        if any_neg[j] || neg_any[j]
+            r_one = λ * sum(abs, g) + μ(l, u)
+        elseif any_pos[j]
+            r_one = sum(abs, gd .- (1 - λ) .* g) + μ(l, u)
+        else # pos_any[j]
+            r_one = sum(abs, gd .+ (1 - λ) .* g) + μ(l, u)
+        end
         mask[j] = r_d < r_one
     end
     return mask
@@ -178,4 +195,11 @@ function init_relu_zonotope(PS :: PropState, input_zono_cache :: CachedZonotope,
         end
     end
     return Zonotope(generators, c, influence, generator_ids, owned_generators)
+end
+
+struct PropagationInfeasibleException <: Exception
+    msg::String
+    function PropagationInfeasibleException()
+        return new("Propagation infeasible: No feasible solution found for the given constraints.")
+    end
 end

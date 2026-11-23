@@ -208,18 +208,26 @@ function propagate_layer!(
         any_pos,
         pos_any,
         any_any
-    ) = get_selectors([lower₁ upper₁], [lower₂ upper₂], [∂lower ∂upper])
-    # Phase cases are computed from the cached (intersected) bounds, the same bounds the relaxation
-    # parameters below use. Cached ⊆ fresh, so a unit can only move from an unstable to a stable case,
-    # never the other way; the generator columns allocated in init_layer! (from fresh bounds) therefore
+    ) = get_selectors(lower₁, upper₁, lower₂, upper₂, ∂lower, ∂upper)
+    # Phase cases are computed from the cached (intersected) bounds
+    # Cached Interval ⊆ Fresh Interval
+    # Therefore, a unit can only move from an unstable to a stable case not the other way.
+    # The generator columns allocated in init_layer! (from fresh bounds) therefore
     # remain an upper bound.
     if VeryDiff.ONE_SIDED_DIFF_FALLBACK[]
         # Moved rows are one-sided under the cached bounds, hence (cached ⊆ bounds at allocation time) in the union
         # any_neg|neg_any|any_pos|pos_any|any_any of the allocation bounds, for which init_layer! preallocates
         # ∂ columns when this flag is set.
-        fallback = VeryDiff.NARROWER_DIFF_FALLBACK[] ?
-            narrower_d_based(Zin, lower₁, upper₁, lower₂, upper₂, ∂lower, ∂upper, any_neg, neg_any, any_pos, pos_any) :
-            get_selectors(bounds₁, bounds₂, ∂bounds)[10]
+        if VeryDiff.NARROWER_DIFF_FALLBACK[]
+            fallback = narrower_d_based(Zin, lower₁, upper₁, lower₂, upper₂, ∂lower, ∂upper, any_neg, neg_any, any_pos, pos_any)
+        else
+            # Fallback to any_any for all rows that are one-sided under the cached bounds
+            # but in any_any under the current bounds.
+            fallback = get_selectors(
+                @view bounds₁[:,1], @view bounds₁[:,2],
+                @view bounds₂[:,1], @view bounds₂[:,2],
+                @view ∂bounds[:,1], @view ∂bounds[:,2])[10]
+        end
         one_sided_diff_fallback!(any_neg, neg_any, any_pos, pos_any, any_any, fallback)
     end
     # Do NOT use counts created above for new_gen₁ / new_gen₂,

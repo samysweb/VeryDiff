@@ -20,6 +20,6 @@ include("Diff_Transformers.jl")
 include("BoundRows.jl")
 include("Network.jl")
 
-export propagate!
+export propagate!, PropagationInfeasibleException
 
 end

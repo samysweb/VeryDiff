@@ -121,18 +121,26 @@ function worker_function_internal(work_queue, threadid, N,N1,N2,num_threads, pro
         end
         total_zonos+=1
         Zin = prop_state.zono_storage.zonotopes[1].zonotope
-        prop_state = propagate!(N,prop_state)
-        Zout = prop_state.zono_storage.zonotopes[end].zonotope
-        if first
-            println("Zono Bounds:")
-            bounds = zono_bounds(Zout.∂Z)
-            println(bounds[:,1])
-            println(bounds[:,2])
-            first=false
+        feasible = true
+        try
+            prop_state = propagate!(N,prop_state)
+        catch PropagationInfeasibleException
+            # This branch is infeasible, so we can skip it and continue with the next task.
+            feasible = false
         end
-        prop_satisfied, cex, heuristics_info, verification_status, distance_bound = property_check(N1, N2, Zin, Zout, verification_task.verification_status)
+        if feasible
+            Zout = prop_state.zono_storage.zonotopes[end].zonotope
+            if first
+                println("Zono Bounds:")
+                bounds = zono_bounds(Zout.∂Z)
+                println(bounds[:,1])
+                println(bounds[:,2])
+                first=false
+            end
+            prop_satisfied, cex, heuristics_info, verification_status, distance_bound = property_check(N1, N2, Zin, Zout, verification_task.verification_status)
+        end
         global FIRST_ROUND[] = false
-        if !prop_satisfied
+        if feasible && !prop_satisfied
             if !isnothing(cex)
                 @assert all(zono_bounds(Zin.Z₁)[:,1] .<= cex[1] .&& cex[1] .<= zono_bounds(Zin.Z₁)[:,2])
                 println("\nFound counterexample: $(cex)")

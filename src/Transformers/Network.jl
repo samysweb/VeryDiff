@@ -32,9 +32,19 @@ function propagate!(N :: GeminiNetwork, P :: PropState)
         # @debug "Processing DiffLayer at index $(diff_layer.layer_idx) with bounds cache initialized=$(bounds_cache.initialized)"
         is_relu = K > 0 && diff_layer.layer1 isa ONNXRelu
         # Bound rows of earlier ReLU layers tighten this layer's cache before the transformer uses it.
-        is_relu && dual_tighten!(bounds_cache, input_zonotopes[1], bound_rows)
+        feasible = true
+        if is_relu
+            feasible = dual_tighten!(bounds_cache, input_zonotopes[1], bound_rows)
+            # TODO: Add feasibility check here (can be switched on via flag)
+        end
+        if !feasible
+            throw(PropagationInfeasibleException())
+        end
         propagate_layer!(outputs, diff_layer, input_zonotopes; bounds_cache=bounds_cache)
-        is_relu && collect_bound_rows!(bound_rows, bounds_cache, input_zonotopes[1], K, VeryDiff.BOUND_ROWS_RTOL[])
+        if is_relu
+            # TODO: Check this
+            collect_bound_rows!(bound_rows, bounds_cache, input_zonotopes[1], K, VeryDiff.BOUND_ROWS_RTOL[])
+        end
         #@debug "Layer $(diff_layer.layer_idx) output Zonotope ∂Z bounds: $(zono_bounds(output_zonotope_ref.zonotope.∂Z)[1:5,:])"
         #@debug "Layer $(diff_layer.layer_idx) output Zonotope Z₁ bounds: $(zono_bounds(output_zonotope_ref.zonotope.Z₁)[1:5,:])"
     end
