@@ -263,15 +263,66 @@ function apply_affine!(out, terms::Tuple, gen, bias, owned, first_col; loop=fals
     return out
 end
 
+# ---- fused dense executor: every output column is written exactly once (no prior zeroing needed).
+# Per column, all contributing source columns are combined while the output column stays in L1.
+function fused_block!(O::Matrix{Float64}, contribs::Vector{Tuple{Vector{Float64},Matrix{Float64}}})
+    n = size(O, 1)
+    @inbounds for col in 1:size(O, 2)
+        written = false
+        for (c, G) in contribs
+            col > size(G, 2) && continue
+            if written
+                @simd for r in 1:n
+                    O[r, col] += c[r] * G[r, col]
+                end
+            else
+                @simd for r in 1:n
+                    O[r, col] = c[r] * G[r, col]
+                end
+                written = true
+            end
+        end
+        if !written
+            @simd for r in 1:n
+                O[r, col] = 0.0
+            end
+        end
+    end
+    return O
+end
+
+function apply_affine_fused!(out, terms::Tuple, gen, bias, owned, first_col)
+    for i in eachindex(out.Gs)
+        contribs = Tuple{Vector{Float64},Matrix{Float64}}[]
+        for t in terms, (j, ii) in enumerate(t.idx)
+            ii == i && push!(contribs, (t.coeff, t.src.Gs[j]))
+        end
+        fused_block!(out.Gs[i], contribs)
+    end
+    out.c .= bias
+    for t in terms
+        out.c .+= t.coeff .* t.src.c
+    end
+    add_new_generators!(out, gen, owned, first_col)
+    return out
+end
+
+relu_terms(C, inp) = (DiagTerm(C.x₁, inp.Zin₁, inp.pre₁),
+                      DiagTerm(C.y₁, inp.Zout₁, inp.post₁),
+                      DiagTerm(C.x₂, inp.Zin₂, inp.pre₂),
+                      DiagTerm(C.y₂, inp.Zout₂, inp.post₂),
+                      DiagTerm(C.∂x, inp.Zin∂, inp.∂pre))
+
 function relu_proposed!(out, inp, b, ph::Vector{Phase}, C::StructVector{RowCoeffs}; loop=false)
     classify_phases!(ph, b)
     relu_diff_coeffs!(C, ph, b)
-    terms = (DiagTerm(C.x₁, inp.Zin₁, inp.pre₁),
-             DiagTerm(C.y₁, inp.Zout₁, inp.post₁),
-             DiagTerm(C.x₂, inp.Zin₂, inp.pre₂),
-             DiagTerm(C.y₂, inp.Zout₂, inp.post₂),
-             DiagTerm(C.∂x, inp.Zin∂, inp.∂pre))
-    apply_affine!(out, terms, C.gen, C.bias, inp.owned, inp.∂old_gen + 1; loop)
+    apply_affine!(out, relu_terms(C, inp), C.gen, C.bias, inp.owned, inp.∂old_gen + 1; loop)
+end
+
+function relu_fused!(out, inp, b, ph::Vector{Phase}, C::StructVector{RowCoeffs})
+    classify_phases!(ph, b)
+    relu_diff_coeffs!(C, ph, b)
+    apply_affine_fused!(out, relu_terms(C, inp), C.gen, C.bias, inp.owned, inp.∂old_gen + 1)
 end
 
 # ---------------------------------------------------------------- setup
@@ -296,13 +347,21 @@ function make_inputs(dim, ng, b)
     Zout₁ = Z([randn(dim, ng + new₁)], randn(dim))   # result of single-network ReLU
     Zout₂ = Z([randn(dim, ng + new₂)], randn(dim))
     Zin∂ = Z([randn(dim, ng), randn(dim, ng), randn(dim, ng)], randn(dim))
-    out_widths = [ng + new₁, ng + new₂, ng + dim]   # ∂Z blocks: id(Z₁), id(Z₂), owned
+    ∂new = count(((b.l₁ .< 0) .& (b.u₁ .> 0)) .| ((b.l₂ .< 0) .& (b.u₂ .> 0)) .&
+                 .!((b.∂l .== 0) .& (b.∂u .== 0)))   # any_any | any_pos | pos_any (upper bound)
+    out_widths = [ng + new₁, ng + new₂, ng + ∂new]  # ∂Z blocks: id(Z₁), id(Z₂), owned
     return (; Zin₁, Zin₂, Zout₁, Zout₂, Zin∂,
               pre₁=[1], post₁=[1], pre₂=[2], post₂=[2], ∂pre=[1, 2, 3],
               owned=3, ∂old_gen=ng, out_widths)
 end
 
 fresh_out(inp, dim) = Z([zeros(dim, w) for w in inp.out_widths], zeros(dim))   # as get_zonotope!
+garbage_out(inp, dim) = Z([fill(NaN, dim, w) for w in inp.out_widths], fill(NaN, dim))
+function zero_out!(o)   # what get_zonotope! does on every call
+    foreach(g -> fill!(g, 0.0), o.Gs)
+    fill!(o.c, 0.0)
+    return o
+end
 
 # ---------------------------------------------------------------- run
 const B = make_bounds(DIM)
@@ -315,6 +374,12 @@ function check_equal()
     o3 = relu_proposed!(fresh_out(INP, DIM), INP, B, Vector{Phase}(undef, DIM),
                         StructVector{RowCoeffs}(undef, DIM); loop=true)
     println("loop executor Gs max diff: ", maximum(maximum(abs.(g1 .- g2)) for (g1, g2) in zip(o1.Gs, o3.Gs)))
+    # fused executor starts from NaN garbage: any element it fails to write shows up as NaN
+    o4 = relu_fused!(garbage_out(INP, DIM), INP, B, Vector{Phase}(undef, DIM),
+                     StructVector{RowCoeffs}(undef, DIM))
+    println("fused executor (from NaN output) Gs max diff: ",
+            maximum(maximum(abs.(g1 .- g2)) for (g1, g2) in zip(o1.Gs, o4.Gs)),
+            ", c max diff: ", maximum(abs.(o1.c .- o4.c)))
     # reference (branchy) table vs. branchless kernel
     ph = classify_phases!(Vector{Phase}(undef, DIM), B)
     ref = relu_diff_row.(ph, B.l₁, B.u₁, B.l₂, B.u₂, B.∂l, B.∂u)
@@ -338,6 +403,13 @@ function bench()
     print("proposed (loop executor):      "); @btime relu_proposed!(o, $INP, $B, $ph, $C; loop=true) setup=(o = fresh_out($INP, DIM)) evals=1
     end
 
+    println("\n-- full ∂Z update INCLUDING the zeroing get_zonotope! does (fused needs none)")
+    for _ in 1:2
+    print("current + zeroing:        "); @btime relu_current!(zero_out!(o), $INP, $B) setup=(o = garbage_out($INP, DIM)) evals=1
+    print("loop executor + zeroing:  "); @btime relu_proposed!(zero_out!(o), $INP, $B, $ph, $C; loop=true) setup=(o = garbage_out($INP, DIM)) evals=1
+    print("fused executor:           "); @btime relu_fused!(o, $INP, $B, $ph, $C) setup=(o = garbage_out($INP, DIM)) evals=1
+    end
+
     println("\n-- coefficient/selector part only")
     print("current get_selectors:            "); @btime get_selectors($B.l₁, $B.u₁, $B.l₂, $B.u₂, $B.∂l, $B.∂u)
     print("proposed classify + coeff kernel: "); @btime relu_diff_coeffs!($C, classify_phases!($ph, $B), $B)
@@ -351,12 +423,17 @@ bench()
 # Usage: needs BenchmarkTools and StructArrays (standalone, does not load VeryDiff):
 #   julia -O3 --project=<env with BenchmarkTools+StructArrays> microbenchmarks/relu_case_table.jl
 #
-# Results (shared 4-core container, DIM=784, NUM_GENS=1000, two runs):
-# -- full ∂Z update (output zeroing excluded, as done by get_zonotope! in both)
-# current:                         9.546 ms / 13.528 ms (177 allocations: 4.52 MiB)
-# proposed (broadcast executor):  11.202 ms / 14.201 ms (203 allocations: 14.05 MiB)
-# proposed (loop executor):        5.963 ms /  6.498 ms (26 allocations: 8.51 KiB)
+# Results (shared 4-core container, DIM=784, NUM_GENS=1000, two runs each; timings noisy ±30%):
+# -- full ∂Z update (output zeroing excluded)
+# current:                         8.2 / 8.6 ms   (177 allocations: 4.52 MiB)
+# proposed (broadcast executor):   8.7 / 9.9 ms   (203 allocations: 14.05 MiB)
+# proposed (loop executor):        3.8 / 6.2 ms   (26 allocations: 8.51 KiB)
+# -- full ∂Z update INCLUDING the zeroing get_zonotope! does (fused executor needs none)
+# current + zeroing:              10.5 / 10.2 ms  (177 allocations: 4.52 MiB)
+# loop executor + zeroing:         6.9 / 7.1 ms   (26 allocations: 8.51 KiB)
+# fused executor:                  4.1 / 4.8 ms   (6 allocations: 576 bytes)
 # -- coefficient/selector part only
-# current get_selectors:              19.756 μs (45 allocations: 2.81 KiB)
-# proposed classify + coeff kernel:    3.493 μs (0 allocations: 0 bytes)
-#   branchy reference broadcast:       2.354 μs (3 allocations: 42.95 KiB)
+# current get_selectors:              19.8 μs (45 allocations: 2.81 KiB)
+# proposed classify + coeff kernel:    3.1 μs (0 allocations: 0 bytes)
+#   branchy reference broadcast:       2.3 μs (3 allocations: 42.95 KiB)
+# All variants produce identical ∂Z (fused checked starting from a NaN-filled output).
