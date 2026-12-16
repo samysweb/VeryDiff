@@ -307,6 +307,66 @@ function apply_affine_fused!(out, terms::Tuple, gen, bias, owned, first_col)
     return out
 end
 
+# ---- hybrid executor: fused over the block's active rows only, plus zeroing of its dead rows.
+# Every element is still written exactly once, so no prior zeroing is needed.
+function hybrid_block!(O::Matrix{Float64}, contribs::Vector{Tuple{Vector{Float64},Matrix{Float64}}},
+                       active::Vector{Int}, dead::Vector{Int})
+    n = size(O, 1)
+    @inbounds for col in 1:size(O, 2)
+        written = false
+        for (c, G) in contribs
+            col > size(G, 2) && continue
+            if written
+                @simd for r in active
+                    O[r, col] += c[r] * G[r, col]
+                end
+            else
+                @simd for r in active
+                    O[r, col] = c[r] * G[r, col]
+                end
+                written = true
+            end
+        end
+        if written
+            @simd for r in dead
+                O[r, col] = 0.0
+            end
+        else
+            @simd for r in 1:n
+                O[r, col] = 0.0
+            end
+        end
+    end
+    return O
+end
+
+function apply_affine_hybrid!(out, terms::Tuple, gen, bias, owned, first_col)
+    n = length(out.c)
+    for i in eachindex(out.Gs)
+        contribs = Tuple{Vector{Float64},Matrix{Float64}}[]
+        for t in terms, (j, ii) in enumerate(t.idx)
+            ii == i && push!(contribs, (t.coeff, t.src.Gs[j]))
+        end
+        mask = falses(n)
+        for (c, _) in contribs
+            mask .|= c .!= 0.0
+        end
+        hybrid_block!(out.Gs[i], contribs, findall(mask), findall(!, mask))
+    end
+    out.c .= bias
+    for t in terms
+        out.c .+= t.coeff .* t.src.c
+    end
+    add_new_generators!(out, gen, owned, first_col)
+    return out
+end
+
+function relu_hybrid!(out, inp, b, ph::Vector{Phase}, C::StructVector{RowCoeffs})
+    classify_phases!(ph, b)
+    relu_diff_coeffs!(C, ph, b)
+    apply_affine_hybrid!(out, relu_terms(C, inp), C.gen, C.bias, inp.owned, inp.∂old_gen + 1)
+end
+
 relu_terms(C, inp) = (DiagTerm(C.x₁, inp.Zin₁, inp.pre₁),
                       DiagTerm(C.y₁, inp.Zout₁, inp.post₁),
                       DiagTerm(C.x₂, inp.Zin₂, inp.pre₂),
@@ -424,21 +484,24 @@ end
 
 function sweep_stable(; fracs=(0.0, 0.25, 0.5, 0.75, 0.9, 0.97))
     println("\n-- sweep over fraction of NEG_NEG rows (times include zeroing where needed; min of samples)")
-    println(rpad("NEG_NEG", 9), rpad("current+zero", 14), rpad("loop+zero", 12), rpad("loop(no zero)", 15), rpad("fused", 10), "fused == current")
+    println(rpad("NEG_NEG", 9), rpad("current+zero", 14), rpad("loop+zero", 12), rpad("loop(no zero)", 15), rpad("fused", 10), rpad("hybrid", 10), "fused/hybrid == current")
     for f in fracs
         b = make_bounds(DIM; stable_neg=f)
         inp = make_inputs(DIM, NUM_GENS, b)
         ph = Vector{Phase}(undef, DIM); C = StructVector{RowCoeffs}(undef, DIM)
         ref = relu_current!(fresh_out(inp, DIM), inp, b)
         fu = relu_fused!(garbage_out(inp, DIM), inp, b, ph, C)
-        ok = all(g1 == g2 for (g1, g2) in zip(ref.Gs, fu.Gs)) && maximum(abs.(ref.c .- fu.c)) < 1e-12
+        hy = relu_hybrid!(garbage_out(inp, DIM), inp, b, ph, C)
+        same(o) = all(g1 == g2 for (g1, g2) in zip(ref.Gs, o.Gs)) && maximum(abs.(ref.c .- o.c)) < 1e-12
+        ok = same(fu) && same(hy)
         t_cur  = @belapsed relu_current!(zero_out!(o), $inp, $b) setup=(o = garbage_out($inp, DIM)) evals=1
         t_loop = @belapsed relu_proposed!(zero_out!(o), $inp, $b, $ph, $C; loop=true) setup=(o = garbage_out($inp, DIM)) evals=1
         t_lnz  = @belapsed relu_proposed!(o, $inp, $b, $ph, $C; loop=true) setup=(o = fresh_out($inp, DIM)) evals=1
         t_fus  = @belapsed relu_fused!(o, $inp, $b, $ph, $C) setup=(o = garbage_out($inp, DIM)) evals=1
+        t_hyb  = @belapsed relu_hybrid!(o, $inp, $b, $ph, $C) setup=(o = garbage_out($inp, DIM)) evals=1
         ms(t) = rpad(string(round(t * 1e3; digits=2), " ms"), 12)
         frac = round(count(==(NEG_NEG), classify_phases!(ph, b)) / DIM; digits=2)
-        println(rpad(string(frac), 9), rpad(ms(t_cur), 14), rpad(ms(t_loop), 12), rpad(ms(t_lnz), 15), rpad(ms(t_fus), 10), ok)
+        println(rpad(string(frac), 9), rpad(ms(t_cur), 14), rpad(ms(t_loop), 12), rpad(ms(t_lnz), 15), rpad(ms(t_fus), 10), rpad(ms(t_hyb), 10), ok)
     end
 end
 
@@ -474,3 +537,15 @@ sweep_stable()
 # 0.78     5.22 ms       2.47 ms     1.62 ms        2.67 ms
 # 0.9      3.26 ms       1.52 ms     0.73 ms        2.52 ms
 # 0.96     1.97 ms       1.07 ms     0.31 ms        2.48 ms
+#
+# Sweep incl. hybrid executor (fused over active rows + zeroing of dead rows), two runs (forward/reverse):
+# NEG_NEG  current+zero  loop+zero   loop(no zero)  fused          hybrid
+# ~0.05    9.5 ms        4.7–6.8 ms  3.3–5.1 ms     3.1–3.4 ms     4.7–7.1 ms
+# ~0.30    9.1–9.6 ms    4.6–5.6 ms  2.9–5.2 ms     3.3–3.8 ms     4.9–6.8 ms
+# 0.51     7.2–7.7 ms    3.5 ms      2.4 ms         2.6–4.7 ms     4.6–6.4 ms
+# 0.78     5.0–5.3 ms    2.5–2.6 ms  1.6 ms         2.6 ms         3.3–3.8 ms
+# 0.90     2.8–3.3 ms    1.4–1.5 ms  0.6–0.7 ms     2.4–2.5 ms     2.6 ms
+# 0.96     1.9–2.0 ms    1.0–1.1 ms  0.2–0.3 ms     2.5 ms         1.6–1.8 ms
+# Conclusion: hybrid loses everywhere (indexed active-row passes are slower than contiguous ones;
+# indexed dead-row zeroing costs about as much as a memset). Best: fused below ~50% dead rows,
+# loop executor + fill! above. "loop(no zero)" is only a lower bound (assumes pre-zeroed output).
