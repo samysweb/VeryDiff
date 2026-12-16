@@ -5,7 +5,11 @@ function propagate!(N :: GeminiNetwork, P :: PropState)
     end
     K = VeryDiff.BOUND_ROWS[]
     bound_rows = BoundRow[]
-    for diff_layer in get_layers(N)
+    for (layer_count, diff_layer) in enumerate(get_layers(N))
+        if P.exec_depth != -1 && layer_count > P.exec_depth
+            @debug "Reached execution depth limit $(P.exec_depth). Stopping propagation."
+            break
+        end
         # @debug "Propagating layer: $(typeof(diff_layer))"
         input_positions = get_inputs(diff_layer)
         output_positions = get_outputs(diff_layer)
