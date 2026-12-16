@@ -35,14 +35,18 @@ function propagate!(N :: GeminiNetwork, P :: PropState)
         feasible = true
         if is_relu
             feasible = dual_tighten!(bounds_cache, input_zonotopes[1], bound_rows)
-            # TODO: Add feasibility check here (can be switched on via flag)
+            is_infeasible = infeasible_rows(bound_rows)
+            if !isnothing(is_infeasible)
+                # TODO: Check LP-based re-check for infeasibility?
+                feasible = false
+                @debug "Layer $(diff_layer.layer_idx) infeasible due to bound rows: $is_infeasible"
+            end
         end
         if !feasible
             throw(PropagationInfeasibleException())
         end
         propagate_layer!(outputs, diff_layer, input_zonotopes; bounds_cache=bounds_cache)
         if is_relu
-            # TODO: Check this
             collect_bound_rows!(bound_rows, bounds_cache, input_zonotopes[1], K, VeryDiff.BOUND_ROWS_RTOL[])
         end
         #@debug "Layer $(diff_layer.layer_idx) output Zonotope ∂Z bounds: $(zono_bounds(output_zonotope_ref.zonotope.∂Z)[1:5,:])"

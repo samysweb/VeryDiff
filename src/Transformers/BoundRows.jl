@@ -245,12 +245,14 @@ function dual_tighten!(bc::BoundsCache, Zin::DiffZonotope, rows::Vector{BoundRow
             # We now have two valid upper bounds
             # -> Choose the tighter one
             if isfinite(ub)
-                # hi[j] = min(hi[j], ub)
-                hi[j] = min(hi[j], nextfloat(ub + 1e-12 * abs(ub)))
+                hi[j] = min(hi[j], ub)
+                # TODO(steuber):
+                # For floating point soundness, this requires modification
             end
             if isfinite(lb)
-                # lo[j] = max(lo[j], lb)
-                lo[j] = max(lo[j], prevfloat(lb - 1e-12 * abs(lb)))
+                lo[j] = max(lo[j], lb)
+                # TODO(steuber):
+                # For floating point soundness, this requires modification
             end
             if lo[j] > hi[j]
                 return false
@@ -267,11 +269,11 @@ Test whether the rows have no common solution in the noise box, one row and pair
 One row a·ε ≤ β: infeasible if min over the box of a·ε = −‖a‖₁ is > β.
 Two rows: infeasible if min a₁·ε over {box, a₂·ε ≤ β₂} is > β₁. By weak duality, for each λ ≥ 0
     min a₁·ε ≥ −(‖−a₁ − λa₂‖₁ + λβ₂),
-so the test is −dual_one_row(−a₁, a₂, β₂) > β₁ (a Farkas certificate with two multipliers 1 and λ). Both tests
-need a margin of rtol·(1 + |β₁| + ‖a₁‖₁), so that rounding cannot make a feasible set look empty.
+so the test is −dual_one_row(−a₁, a₂, β₂) > β₁ (a Farkas certificate with two multipliers 1 and λ).
 Return nothing, or (i, j) with the indices of the rows (j = i for a single row).
 """
-function infeasible_rows(rows::Vector{BoundRow}; rtol::Float64=1e-9)
+function infeasible_rows(rows::Vector{BoundRow})
+    # TODO(steuber): Floating point soundness needs a margin for comparisons
     isempty(rows) && return nothing
     Zs = Zonotope[]
     for r in rows
@@ -279,14 +281,38 @@ function infeasible_rows(rows::Vector{BoundRow}; rtol::Float64=1e-9)
     end
     offset, m = generator_layout(Zs)
     vecs = [row_vector(r, offset, m) for r in rows]
-    margin(a, β) = rtol * (1 + abs(β) + sum(abs, a))
+    # Check each row individually
     for (i, (a, β)) in enumerate(vecs)
-        isfinite(β) || continue
-        -sum(abs, a) > β + margin(a, β) && return (i, i)
+        if !isfinite(β)
+            # Degenerate case: constraint is inactive, so it cannot be infeasible
+            continue
+        end
+        if β < -sum(abs, a)
+            # row i is infeasible by itself
+            return (i, i)
+        end
     end
-    for (i, (a₁, β₁)) in enumerate(vecs), (j, (a₂, β₂)) in enumerate(vecs)
-        (i != j && isfinite(β₁) && isfinite(β₂)) || continue
-        -dual_one_row(.-a₁, a₂, β₂) > β₁ + margin(a₁, β₁) && return (i, j)
+    # Check each pair of rows
+    for (i, (a₁, β₁)) in enumerate(vecs)
+        for (j, (a₂, β₂)) in enumerate(vecs)
+            if j <= i || !isfinite(β₁) || !isfinite(β₂)
+                continue
+            end
+            # Let's consider the constraint  a₁·ε ≤ β₁:
+            # If a₂·ε ≤ β₂ induces that β₁ < a₁·ε,
+            # then the two constraints are infeasible together.
+            # For any λ ≥ 0, we have:
+            #   a₁·ε ≥ a₁·ε + λ(a₂·ε - β₂) (since a₂·ε ≤ β₂ -> λ(a₂·ε - β₂) ≤ 0)
+            # = (a₁ + λ a₂)·ε - λ β₂
+            # ≥ -‖a₁ + λ a₂‖₁ - λ β₂ (since ε ∈ [-1, 1]^m)
+            # = -(‖a₁ + λ a₂‖₁ + λ β₂)
+            # = -(‖-a₁ - λ a₂‖₁ + λ β₂) (since ‖x‖₁ = ‖-x‖₁)
+            # We can choose any λ ≥ 0 to maximize the right-hand side, which gives the tightest lower bound on a₁·ε via -dual_one_row(.-a₁, a₂, β₂) (with dual_one_row minimizing).
+            optimal_val = -dual_one_row(.-a₁, a₂, β₂)
+            if isfinite(optimal_val) && β₁ < optimal_val
+                return (i, j)
+            end
+        end
     end
     return nothing
 end
@@ -299,22 +325,38 @@ bounds. The gap of a bound is its distance to the zonotope bound, relative to th
 Only bounds with gap > `rtol` are candidates; the `K` largest gaps are kept (ties: variable, neuron, upper first).
 """
 function collect_bound_rows!(rows::Vector{BoundRow}, bc::BoundsCache, Zin::DiffZonotope, K::Int, rtol::Float64)
-    (K > 0 && bc.initialized) || return rows
-    candidates = Tuple{Float64,Int,Int,Bool,Float64}[]          # (gap, variable, neuron, upper, bound)
+    if K <= 0 || !bc.initialized
+        # Row collection not active
+        return rows
+    end
+    # Collect candidates (gap, variable, neuron, upper, bound)
+    candidates = Tuple{Float64,Int,Int,Bool,Float64}[]
     for (v, lo, hi) in ((1, bc.lower₁, bc.upper₁), (2, bc.lower₂, bc.upper₂), (3, bc.∂lower, bc.∂upper))
         zb = zono_bounds(bound_row_variable(Zin, v))
         for j in eachindex(lo)
             w = zb[j, 2] - zb[j, 1]
-            w > 1e-12 || continue
+            if w <= 1e-9
+                # Absurdly small interval: skip this row
+                continue
+            end
             gap_up = (zb[j, 2] - hi[j]) / w
-            isfinite(hi[j]) && gap_up > rtol && push!(candidates, (gap_up, v, j, true, hi[j]))
+            if isfinite(hi[j]) && gap_up > rtol
+                push!(candidates, (gap_up, v, j, true, hi[j]))
+            end
             gap_lo = (lo[j] - zb[j, 1]) / w
-            isfinite(lo[j]) && gap_lo > rtol && push!(candidates, (gap_lo, v, j, false, lo[j]))
+            if isfinite(lo[j]) && gap_lo > rtol
+                push!(candidates, (gap_lo, v, j, false, lo[j]))
+            end
         end
     end
+    # Sort candidates by gap (descending), variable, neuron, upper first
     sort!(candidates; by = x -> (-x[1], x[2], x[3], !x[4]))
     for (_, v, j, upper, b) in Iterators.take(candidates, K)
-        push!(rows, upper ? BoundRow(Zin, [(v, j, 1.0)], b) : BoundRow(Zin, [(v, j, -1.0)], -b))
+        if upper
+            push!(rows, BoundRow(Zin, [(v, j, 1.0)], b))
+        else
+            push!(rows, BoundRow(Zin, [(v, j, -1.0)], -b))
+        end
     end
     return rows
 end
