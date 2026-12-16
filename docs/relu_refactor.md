@@ -164,7 +164,7 @@ differential case:
     end
 
     # ---------------------------------------------------------------- differential
-    @enum ReluDiffKind ZERO PASS_DIFF COPY_Y1 COPY_Y2 ONE_SIDED_1 ONE_SIDED_2 DIFF_BASED DIFF_INTERVAL
+    @enum ReluDiffKind ZERO PASS_DIFF COPY_Y1 COPY_Y2 ONE_SIDED_1 ONE_SIDED_2 DIFF_BASED
 
     function applicable(kind::ReluDiffKind, r::RowBounds)
         if kind == ZERO            # both dead, or z₁ == z₂
@@ -180,9 +180,7 @@ differential case:
         elseif kind == ONE_SIDED_2 # network 1 active, network 2 unstable
             return r.l₁ >= 0.0 && r.l₂ < 0.0 && 0.0 < r.u₂
         elseif kind == DIFF_BASED  # only uses the bounds of d
-            return r.∂l < r.∂u
-        elseif kind == DIFF_INTERVAL
-            return true
+            return r.∂l <= r.∂u
         end
     end
 
@@ -204,12 +202,23 @@ differential case:
             a = -r.l₂ / (r.u₂ - r.l₂)
             return Relax(Zin₂ = a, Zin∂ = 1.0, err = (-a * r.u₂, 0.0))
         elseif kind == DIFF_BASED
-            λ = clamp(r.∂u / (r.∂u - r.∂l), 0.0, 1.0)
+            λ = diff_slope(r.∂l, r.∂u)
             ν = λ * max(0.0, -r.∂l)
             return Relax(Zin∂ = λ, err = (ν - max(-r.∂l, r.∂u), ν))
-        elseif kind == DIFF_INTERVAL
-            # σ is monotone and 1-Lipschitz: y₁ − y₂ lies between 0 and d
-            return Relax(err = (min(0.0, r.∂l), max(0.0, r.∂u)))
+        end
+    end
+
+    # Slope of the difference-based relaxation. For ∂l == ∂u (d is constant) it is
+    # what clamp(±Inf, 0, 1) gives in the current code: 1 for d > 0, 0 for d ≤ 0.
+    function diff_slope(∂l, ∂u)
+        if ∂l == ∂u
+            if ∂u > 0.0
+                return 1.0
+            else
+                return 0.0
+            end
+        else
+            return clamp(∂u / (∂u - ∂l), 0.0, 1.0)
         end
     end
 end
@@ -222,10 +231,13 @@ Notes:
 - The error intervals are equivalent to the current code:
   `[0, α₁u₁] = μ₁ ± μ₁`, `[−α₂u₂, 0] = −μ₂ ± μ₂`,
   `[∂ν − 2∂μ, ∂ν] = (∂ν − ∂μ) ± ∂μ`, and for the single network `[0, −λl] = μ ± μ`.
-- **`DIFF_INTERVAL` is new.** It is applicable to every row and needs no division,
-  which makes totality trivial. It also covers the degenerate rows `∂l == ∂u ≠ 0`
-  with both networks unstable, where the current code divides by zero and relies on
-  `±Inf` to get a (by hand calculation sound) result.
+- **Constant difference (`∂l == ∂u`).** The current code divides by zero there and
+  relies on `clamp(±Inf, 0, 1)`. `diff_slope` makes that explicit (λ = 1 for
+  `d > 0`, λ = 0 otherwise), so the result is unchanged and no division by zero
+  happens. By hand: for `d = c > 0` this gives `∂y ∈ c + [−c, 0] = [0, c]`, for
+  `c < 0` it gives `[c, 0]`, both sound. With the precondition `∂l ≤ ∂u`,
+  `DIFF_BASED` applies to every row with consistent bounds, which makes totality
+  trivial.
 - **The activation function is part of the table.** Concrete network evaluation
   (e.g. checking counterexamples) must call exactly this `activation`, otherwise the
   proof is about a function that never runs.
@@ -245,7 +257,7 @@ struct ReluPolicy
 end
 
 const DEFAULT_PREFERENCE = [ZERO, PASS_DIFF, COPY_Y1, COPY_Y2,
-                            ONE_SIDED_1, ONE_SIDED_2, DIFF_BASED, DIFF_INTERVAL]
+                            ONE_SIDED_1, ONE_SIDED_2, DIFF_BASED]
 
 function choose(policy::ReluPolicy, cached::RowBounds, fresh::RowBounds, radius)
     allowed = filter(k -> applicable(k, cached), policy.preference)
@@ -284,7 +296,7 @@ The only exceptions are degenerate rows where several relaxations apply (e.g.
 0.5–1% of the ∂Z update. That's acceptable, but avoidable:
 
 > **Bitmask idea.** Evaluate `applicable` for every kind and store the result as a
-> `UInt8` bitmask per row (8 kinds fit). `select` receives the mask, and the check
+> `UInt8` bitmask per row (7 kinds fit). `select` receives the mask, and the check
 > `kind in allowed` becomes a single bit test. Measured at 3.9 µs per layer with
 > no allocations (first-applicable-in-order without the full set: 5.3 µs; today's
 > branch-free classification: 0.7 µs).
@@ -423,7 +435,7 @@ lemma relu1_sound: "relu1_applicable K l u ⟹ sound1 relu_activation (relu1_rel
 lemma relu1_total: "l ≤ u ⟹ ∃K. relu1_applicable K l u"
 
 lemma relu_diff_sound: "relu_diff_applicable K b ⟹ sound relu_activation (relu_diff_relax K b) b"
-lemma relu_diff_total: "∃K. relu_diff_applicable K b"         (* DIFF_INTERVAL *)
+lemma relu_diff_total: "dl b ≤ du b ⟹ ∃K. relu_diff_applicable K b"   (* DIFF_BASED *)
 ```
 
 Together with the runtime check in `choose`, this gives: **for every row, whatever
@@ -511,6 +523,7 @@ It accepts only the constructs below and fails on everything else:
 | `if kind == A … elseif kind == B …` (top level of `applicable`/`relax`) | one equation per kind: `"relu_diff_relax A b = …"`; every enum value must be covered |
 | `r.l₁`, `r.∂l` | `l1 b`, `dl b` |
 | `a = e; rest` | `let a = e in rest` |
+| nested `if c … else … end`, both branches ending in `return` | `(if c then … else …)` |
 | `+ - *`, unary `-`, `< <= == >= >`, `&& \|\| !` | the same operators, ∧ ∨ ¬ |
 | `/` | `sdiv` |
 | `max`, `min`, `clamp`, `activation`, helper functions | functions of the same name (prefixed) |
@@ -585,8 +598,8 @@ fun relu1_relax :: "relu1_kind ⇒ real ⇒ real ⇒ relax1" where
 3. **Executor coverage:** fill the output with `NaN`, run, assert no `NaN` remains.
 4. **Equivalence with the old transformer** during migration: same inputs, both
    flags off/on, compare ∂Z (the benchmark already does this for the default path).
-   Expect differences only in degenerate rows (`DIFF_INTERVAL`, ties in the
-   preference order).
+   Expect differences only in degenerate rows where several relaxations apply and
+   the preference order breaks the tie differently (e.g. `l₂ = u₂ = 0`).
 5. **End-to-end containment:** random concrete inputs through both networks land
    inside the output DiffZonotope.
 
@@ -627,14 +640,15 @@ differential tests and the proof build need a local machine or CI.
    `mul!(…, 1.0, 1.0)`).
 
 Each of the steps 2–5 should leave the old and new outputs identical (up to
-rounding in the centers and the degenerate rows above) and be benchmarked against
+rounding in the centers and the tie-breaking in degenerate rows) and be benchmarked against
 `microbenchmarks/relu_case_table.jl`.
 
 ## Open questions
 
 - **`DIFF_BASED` precondition:** the docstring of `narrower_d_based` states the
   difference-based relaxation is sound for all one-sided rows. Is `∂l < ∂u` really
-  its only precondition? The Isabelle proof will settle this.
+  its only precondition, including the constant-difference case? The Isabelle
+  proof will settle this.
 - **Radius before or after `Zout`:** the generic radius needs `Zout₁`/`Zout₂` rows,
   which changes the current order (today the choice happens before the
   single-network propagation). Harmless if the single-network transformers don't
