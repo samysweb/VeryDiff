@@ -1,10 +1,16 @@
 # Refactoring the Diff-ReLU transformer, step by step
 
-This document describes a refactor of the differential ReLU transformer
+This document describes a refactor of the ReLU transformers: the differential one
 (`propagate_layer!` for `DiffLayer{ONNXRelu,ONNXRelu,ONNXRelu}` in
-`src/Transformers/Diff_Transformers.jl`). The goal is readability of the
-soundness-critical parts without losing performance. The same structure is meant
-to carry over to the Dense and AddConst transformers afterwards.
+`src/Transformers/Diff_Transformers.jl`) and the single-network one
+(`src/Transformers/Single_Transformers.jl`). The goals are:
+
+- readability of the soundness-critical parts without losing performance,
+- a structure in which the soundness-critical parts can be exported to Isabelle
+  and proven sound there.
+
+The same structure is meant to carry over to the Dense and AddConst transformers
+and to other activation functions afterwards.
 
 Code in this document is a sketch: names and signatures are proposals, not
 tested code. The performance claims come from `microbenchmarks/relu_case_table.jl`.
@@ -13,38 +19,41 @@ tested code. The performance claims come from `microbenchmarks/relu_case_table.j
 
 0. [Principles](#0-principles)
 1. [Conventions](#1-conventions)
-2. [Step 1: Bounds and sign classification](#step-1-bounds-and-sign-classification)
-3. [Step 2: The relaxation table](#step-2-the-relaxation-table)
+2. [Step 1: Bounds](#step-1-bounds)
+3. [Step 2: The relaxation tables](#step-2-the-relaxation-tables)
 4. [Step 3: Choosing a relaxation per row](#step-3-choosing-a-relaxation-per-row)
 5. [Step 4: From relaxations to coefficient vectors](#step-4-from-relaxations-to-coefficient-vectors)
 6. [Step 5: Allocation](#step-5-allocation)
 7. [Step 6: The executor](#step-6-the-executor)
-8. [Step 7: The assembled transformer](#step-7-the-assembled-transformer)
-9. [Step 8: Tests](#step-8-tests)
-10. [Migration order](#migration-order)
-11. [Open questions](#open-questions)
+8. [Step 7: The assembled transformers](#step-7-the-assembled-transformers)
+9. [Step 8: Export to Isabelle](#step-8-export-to-isabelle)
+10. [Step 9: Tests](#step-9-tests)
+11. [Migration order](#migration-order)
+12. [Open questions](#open-questions)
 
 ---
 
 ## 0. Principles
 
-The current transformer mixes four concerns in about 200 lines:
+The current diff transformer mixes four concerns in about 200 lines:
 
 | Concern | Soundness critical? | New home |
 |---|---|---|
-| The relaxation math (coefficients per case) | **yes** | relaxation table (Step 2) |
-| Which relaxation a row uses (phases, fallback flags) | only through preconditions | chooser (Step 3) |
+| The relaxation math (coefficients per case) | **yes** | relaxation tables (Step 2), proven in Isabelle (Step 8) |
+| Which relaxation a row uses (phases, fallback flags) | no, as long as it only picks applicable relaxations | chooser (Step 3) |
 | Generator-block bookkeeping (ids, sizes, indices) | yes, but generic | allocation + executor (Steps 5, 6) |
 | Memory (caches, zeroing, views) | yes, but generic | executor (Step 6) |
 
 Rules:
 
-- **Soundness lives in one small table.** Each relaxation is a few lines with a
-  written precondition. Everything else either can't affect soundness (the chooser)
-  or is generic and shared by every transformer (the executor).
-- **No metaprogramming.** A plain broadcast of the scalar table was as fast as a
-  macro-generated branchless kernel (2.4 µs vs 3.1 µs at 784 rows); the coefficient
-  computation is about 0.05% of the transformer's runtime.
+- **Soundness lives in small tables.** Each relaxation is a few lines with a
+  precondition (`applicable`). Everything else either can't affect soundness (the
+  chooser) or is generic and shared by every transformer (the executor).
+- **Metaprogramming only to record, never to transform.** The `@relaxation_table`
+  macro (Step 8) stores the syntax tree of a table for the Isabelle export and
+  returns the definitions unchanged. Nothing at runtime is generated. A plain
+  broadcast of the scalar table is fast enough: 2.4 µs at 784 rows, about 0.05% of
+  the transformer's runtime.
 - **Performance is the executor's job.** It's written and tuned once, not in each
   transformer.
 
@@ -53,24 +62,28 @@ Rules:
 Write these at the top of the transformer file:
 
 - **Difference:** `∂ = N₁ − N₂`. The ∂Z input bounds `d = z₁ − z₂`, and the
-  ∂Z output bounds `y₁ − y₂` with `yᵢ = ReLU(zᵢ)`. This follows from the docstring
-  of `narrower_d_based` (`any_pos: ∂ = diff + relaxed ReLU(z1) − z1`).
+  ∂Z output bounds `y₁ − y₂` with `yᵢ = σ(zᵢ)` for the activation function `σ`.
+  This follows from the docstring of `narrower_d_based`
+  (`any_pos: ∂ = diff + relaxed ReLU(z1) − z1`).
 - **Sources** a ∂Z output row may depend on:
 
   | Name | Meaning |
   |---|---|
   | `Zin₁`, `Zin₂` | pre-activation zonotopes of network 1 and 2 (`z₁`, `z₂`) |
-  | `Zout₁`, `Zout₂` | ReLU outputs of the single networks (`y₁`, `y₂`), already relaxed |
+  | `Zout₁`, `Zout₂` | activation outputs of the single networks (`y₁`, `y₂`), already relaxed |
   | `Zin∂` | input difference zonotope (`d`) |
 
+- **Slopes:** use `λ` for the slope of a relaxation everywhere. Today, `α` means
+  `u/(u−l)` in `Single_Transformers.jl` and `−l/(u−l) = 1 − λ` in
+  `Diff_Transformers.jl`; that name goes away.
 - **Generator blocks:** each zonotope is a list of generator matrices with
   `generator_ids`. ∂Z shares blocks with Z₁ and Z₂ (same ids), so terms from
   different sources that write to the same id are added up. Only the executor
   (Step 6) deals with this.
 
-## Step 1: Bounds and sign classification
+## Step 1: Bounds
 
-Move the bounds-cache update out of the transformer and return a per-row bounds view.
+Move the bounds-cache update out of the transformer and return per-row bounds.
 
 ```julia
 struct RowBounds          # scalars for one row
@@ -79,173 +92,202 @@ struct RowBounds          # scalars for one row
     ∂l::Float64; ∂u::Float64
 end
 
-# Intersects the fresh bounds with the cache; returns (cached, fresh) as ReluBounds,
-# a struct of six vectors with a getindex(::ReluBounds, i)::RowBounds.
+# Intersects the fresh bounds with the cache; returns (cached, fresh), each a struct
+# of six vectors with getindex(::ReluBounds, i)::RowBounds.
 cached, fresh = update_bounds!(bounds_cache, Zin)
 ```
 
-Classify each network separately instead of ten combined phases:
+There is no separate phase classification any more: `get_selectors` and its ten
+bit vectors are replaced by evaluating `applicable` (Step 3).
+
+## Step 2: The relaxation tables
+
+### Shared result types
+
+A relaxation is described by the coefficients of a linear part and an error
+**interval**. These types are shared by all activation functions: which sources a
+row can depend on doesn't depend on the activation.
 
 ```julia
-@enum Sign NEG POS ANY
-
-function sign_of(l, u)
-    if u <= 0.0
-        return NEG
-    elseif l >= 0.0
-        return POS
-    else
-        return ANY
-    end
+# Single network:   y ∈ Zin · z + [err[1], err[2]]
+struct Relax1
+    Zin::Float64
+    err::Tuple{Float64,Float64}
 end
-```
 
-The pair `(sign_of(l₁, u₁), sign_of(l₂, u₂))` replaces `get_selectors`. Rows whose
-difference is exactly zero (`∂l == ∂u == 0`) aren't a relaxation case: they get the
-`ZERO` relaxation in Step 3 directly.
-
-## Step 2: The relaxation table
-
-Each relaxation says, for one output row:
-
-```
-∂y ∈ Zin₁·a + Zout₁·b + Zin₂·c + Zout₂·e + Zin∂·f + [err[1], err[2]]
-```
-
-The coefficients are named after their sources, and the error term is an
-**interval**, not a generator/bias pair:
-
-```julia
+# Differential row: ∂y ∈ Zin₁·z₁ + Zout₁·y₁ + Zin₂·z₂ + Zout₂·y₂ + Zin∂·d + [err[1], err[2]]
 struct Relax
     Zin₁::Float64; Zout₁::Float64
     Zin₂::Float64; Zout₂::Float64
     Zin∂::Float64
-    err::Tuple{Float64,Float64}   # ∂y − (linear part) ∈ [err[1], err[2]]
+    err::Tuple{Float64,Float64}
 end
 Relax(; Zin₁=0.0, Zout₁=0.0, Zin₂=0.0, Zout₂=0.0, Zin∂=0.0, err=(0.0, 0.0)) =
     Relax(Zin₁, Zout₁, Zin₂, Zout₂, Zin∂, err)
 ```
 
-One function per relaxation, each with its precondition next to it:
+### The ReLU table
+
+One table per activation function, in its own file (`src/Relaxations/ReLU.jl`),
+wrapped in `@relaxation_table` (Step 8). It contains the activation function itself,
+the relaxation kinds, `applicable` and `relax`, for both the single-network and the
+differential case:
 
 ```julia
-@enum RelaxKind ZERO PASS_DIFF COPY_Y1 COPY_Y2 ONE_SIDED_1 ONE_SIDED_2 DIFF_BASED
+@relaxation_table ReLU begin
 
-α(l, u) = -l / (u - l)              # 1 − λ, with λ = u / (u − l)
+    activation(x) = max(0.0, x)
 
-"""
-Precondition of each relaxation. The chooser may only pick a relaxation whose
-precondition holds; this is the entire soundness obligation of the chooser.
-"""
-function applicable(kind::RelaxKind, r::RowBounds)
-    if kind == ZERO            # both dead, or z₁ == z₂
-        return (r.u₁ <= 0.0 && r.u₂ <= 0.0) || (r.∂l == 0.0 && r.∂u == 0.0)
-    elseif kind == PASS_DIFF   # both active: y₁ − y₂ = z₁ − z₂ = d
-        return r.l₁ >= 0.0 && r.l₂ >= 0.0
-    elseif kind == COPY_Y1     # network 2 dead: ∂ = y₁
-        return r.u₂ <= 0.0
-    elseif kind == COPY_Y2     # network 1 dead: ∂ = −y₂
-        return r.u₁ <= 0.0
-    elseif kind == ONE_SIDED_1 # network 2 active, network 1 unstable
-        return r.l₂ >= 0.0 && r.l₁ < 0.0 < r.u₁
-    elseif kind == ONE_SIDED_2 # network 1 active, network 2 unstable
-        return r.l₁ >= 0.0 && r.l₂ < 0.0 < r.u₂
-    elseif kind == DIFF_BASED  # only uses the bounds of d
-        return r.∂l < r.∂u
-    else
-        error("Unknown relaxation kind: $kind")
+    # ---------------------------------------------------------------- single network
+    @enum Relu1Kind DEAD ACTIVE CROSSING
+
+    function applicable(kind::Relu1Kind, l, u)
+        if kind == DEAD
+            return u <= 0.0
+        elseif kind == ACTIVE
+            return l >= 0.0
+        elseif kind == CROSSING
+            return l < 0.0 && 0.0 < u
+        end
     end
-end
 
-function relax(kind::RelaxKind, r::RowBounds)
-    if kind == ZERO
-        return Relax()
-    elseif kind == PASS_DIFF
-        return Relax(Zin∂ = 1.0)
-    elseif kind == COPY_Y1
-        return Relax(Zout₁ = 1.0)
-    elseif kind == COPY_Y2
-        return Relax(Zout₂ = -1.0)
-    elseif kind == ONE_SIDED_1
-        # y₁ − y₂ = ReLU(z₁) − z₁ + d,  ReLU(z₁) − z₁ ∈ −α₁·z₁ + [0, α₁·u₁]
-        a = α(r.l₁, r.u₁)
-        return Relax(Zin₁ = -a, Zin∂ = 1.0, err = (0.0, a * r.u₁))
-    elseif kind == ONE_SIDED_2
-        # y₁ − y₂ = z₂ − ReLU(z₂) + d,  z₂ − ReLU(z₂) ∈ α₂·z₂ + [−α₂·u₂, 0]
-        a = α(r.l₂, r.u₂)
-        return Relax(Zin₂ = a, Zin∂ = 1.0, err = (-a * r.u₂, 0.0))
-    elseif kind == DIFF_BASED
-        λ = clamp(r.∂u / (r.∂u - r.∂l), 0.0, 1.0)
-        ν = λ * max(0.0, -r.∂l)
-        return Relax(Zin∂ = λ, err = (ν - max(-r.∂l, r.∂u), ν))
-    else
-        error("Unknown relaxation kind: $kind")
+    function relax(kind::Relu1Kind, l, u)
+        if kind == DEAD
+            return Relax1(0.0, (0.0, 0.0))
+        elseif kind == ACTIVE
+            return Relax1(1.0, (0.0, 0.0))
+        elseif kind == CROSSING
+            # triangle relaxation: σ(z) − λz is 0 at z = 0 and −λl = (1−λ)u at both ends
+            λ = u / (u - l)
+            return Relax1(λ, (0.0, -λ * l))
+        end
+    end
+
+    # ---------------------------------------------------------------- differential
+    @enum ReluDiffKind ZERO PASS_DIFF COPY_Y1 COPY_Y2 ONE_SIDED_1 ONE_SIDED_2 DIFF_BASED DIFF_INTERVAL
+
+    function applicable(kind::ReluDiffKind, r::RowBounds)
+        if kind == ZERO            # both dead, or z₁ == z₂
+            return (r.u₁ <= 0.0 && r.u₂ <= 0.0) || (r.∂l == 0.0 && r.∂u == 0.0)
+        elseif kind == PASS_DIFF   # both active: y₁ − y₂ = z₁ − z₂ = d
+            return r.l₁ >= 0.0 && r.l₂ >= 0.0
+        elseif kind == COPY_Y1     # network 2 dead: ∂ = y₁
+            return r.u₂ <= 0.0
+        elseif kind == COPY_Y2     # network 1 dead: ∂ = −y₂
+            return r.u₁ <= 0.0
+        elseif kind == ONE_SIDED_1 # network 2 active, network 1 unstable
+            return r.l₂ >= 0.0 && r.l₁ < 0.0 && 0.0 < r.u₁
+        elseif kind == ONE_SIDED_2 # network 1 active, network 2 unstable
+            return r.l₁ >= 0.0 && r.l₂ < 0.0 && 0.0 < r.u₂
+        elseif kind == DIFF_BASED  # only uses the bounds of d
+            return r.∂l < r.∂u
+        elseif kind == DIFF_INTERVAL
+            return true
+        end
+    end
+
+    function relax(kind::ReluDiffKind, r::RowBounds)
+        if kind == ZERO
+            return Relax()
+        elseif kind == PASS_DIFF
+            return Relax(Zin∂ = 1.0)
+        elseif kind == COPY_Y1
+            return Relax(Zout₁ = 1.0)
+        elseif kind == COPY_Y2
+            return Relax(Zout₂ = -1.0)
+        elseif kind == ONE_SIDED_1
+            # y₁ − y₂ = σ(z₁) − z₁ + d,  σ(z₁) − z₁ ∈ −(1−λ₁)·z₁ + [0, (1−λ₁)·u₁]
+            a = -r.l₁ / (r.u₁ - r.l₁)
+            return Relax(Zin₁ = -a, Zin∂ = 1.0, err = (0.0, a * r.u₁))
+        elseif kind == ONE_SIDED_2
+            # y₁ − y₂ = z₂ − σ(z₂) + d,  z₂ − σ(z₂) ∈ (1−λ₂)·z₂ + [−(1−λ₂)·u₂, 0]
+            a = -r.l₂ / (r.u₂ - r.l₂)
+            return Relax(Zin₂ = a, Zin∂ = 1.0, err = (-a * r.u₂, 0.0))
+        elseif kind == DIFF_BASED
+            λ = clamp(r.∂u / (r.∂u - r.∂l), 0.0, 1.0)
+            ν = λ * max(0.0, -r.∂l)
+            return Relax(Zin∂ = λ, err = (ν - max(-r.∂l, r.∂u), ν))
+        elseif kind == DIFF_INTERVAL
+            # σ is monotone and 1-Lipschitz: y₁ − y₂ lies between 0 and d
+            return Relax(err = (min(0.0, r.∂l), max(0.0, r.∂u)))
+        end
     end
 end
 ```
 
-Compared with the current code, the error intervals are equivalent:
-`[0, α₁u₁] = μ₁ ± μ₁`, `[−α₂u₂, 0] = −μ₂ ± μ₂`, and
-`[∂ν − 2∂μ, ∂ν] = (∂ν − ∂μ) ± ∂μ`.
+Notes:
+
+- Every `if` chain dispatches on the kind and covers every enum value; the export
+  checks that (Step 8). No `else error(...)` branch is needed.
+- The error intervals are equivalent to the current code:
+  `[0, α₁u₁] = μ₁ ± μ₁`, `[−α₂u₂, 0] = −μ₂ ± μ₂`,
+  `[∂ν − 2∂μ, ∂ν] = (∂ν − ∂μ) ± ∂μ`, and for the single network `[0, −λl] = μ ± μ`.
+- **`DIFF_INTERVAL` is new.** It is applicable to every row and needs no division,
+  which makes totality trivial. It also covers the degenerate rows `∂l == ∂u ≠ 0`
+  with both networks unstable, where the current code divides by zero and relies on
+  `±Inf` to get a (by hand calculation sound) result.
+- **The activation function is part of the table.** Concrete network evaluation
+  (e.g. checking counterexamples) must call exactly this `activation`, otherwise the
+  proof is about a function that never runs.
 
 ## Step 3: Choosing a relaxation per row
 
-The chooser decides which sound relaxation to use. It contains all of the precision
-heuristics and all of the flags, and it **can't break soundness** as long as it only
-returns applicable relaxations.
+The chooser is **untrusted**: it gets the set of applicable relaxations for a row,
+picks one of them, and contains all precision heuristics and all flags. It can't
+break soundness, because the set it chooses from is computed by the trusted
+`applicable`, and its result is checked against that set.
 
 ```julia
 struct ReluPolicy
-    one_sided_fallback::Bool   # was VeryDiff.ONE_SIDED_DIFF_FALLBACK[]
-    narrower::Bool             # was VeryDiff.NARROWER_DIFF_FALLBACK[]
+    preference::Vector{ReluDiffKind}   # default order, first applicable wins
+    one_sided_fallback::Bool           # was VeryDiff.ONE_SIDED_DIFF_FALLBACK[]
+    narrower::Bool                     # was VeryDiff.NARROWER_DIFF_FALLBACK[]
 end
 
-function default_kind(r::RowBounds)
-    if r.∂l == 0.0 && r.∂u == 0.0
-        return ZERO
-    end
-    s = (sign_of(r.l₁, r.u₁), sign_of(r.l₂, r.u₂))
-    if s == (NEG, NEG)
-        return ZERO
-    elseif s == (POS, POS)
-        return PASS_DIFF
-    elseif s in ((ANY, NEG), (POS, NEG))
-        return COPY_Y1
-    elseif s in ((NEG, ANY), (NEG, POS))
-        return COPY_Y2
-    elseif s == (ANY, POS)
-        return ONE_SIDED_1
-    elseif s == (POS, ANY)
-        return ONE_SIDED_2
-    else  # (ANY, ANY)
-        return DIFF_BASED
-    end
+const DEFAULT_PREFERENCE = [ZERO, PASS_DIFF, COPY_Y1, COPY_Y2,
+                            ONE_SIDED_1, ONE_SIDED_2, DIFF_BASED, DIFF_INTERVAL]
+
+function choose(policy::ReluPolicy, cached::RowBounds, fresh::RowBounds, radius)
+    allowed = filter(k -> applicable(k, cached), policy.preference)
+    kind = select(policy, allowed, cached, fresh, radius)
+    @assert kind in allowed
+    return kind
 end
 
-# Exactly one network unstable: any_neg, neg_any, any_pos, pos_any in the old naming.
-# (Not pos_neg/neg_pos, even though they share COPY_Y1/COPY_Y2: the current fallback
-# doesn't move those, and init_layer! reserves no columns for them.)
-function is_one_sided(r::RowBounds)
-    unstable₁ = sign_of(r.l₁, r.u₁) == ANY
-    unstable₂ = sign_of(r.l₂, r.u₂) == ANY
-    return unstable₁ != unstable₂
-end
-
-function choose(policy::ReluPolicy, cached::RowBounds, fresh::RowBounds, row_radius)
-    kind = default_kind(cached)
-    if is_one_sided(cached) && applicable(DIFF_BASED, cached)
+function select(policy, allowed, cached, fresh, radius)
+    kind = first(allowed)
+    if is_one_sided(cached) && DIFF_BASED in allowed
         if policy.narrower
-            if row_radius(DIFF_BASED) < row_radius(kind)
+            if radius(DIFF_BASED) < radius(kind)
                 kind = DIFF_BASED
             end
-        elseif policy.one_sided_fallback && default_kind(fresh) == DIFF_BASED
+        elseif policy.one_sided_fallback && both_unstable(fresh)
             kind = DIFF_BASED
         end
     end
-    @debug_assert applicable(kind, cached)
     return kind
 end
+
+# Exactly one network unstable: any_neg, neg_any, any_pos, pos_any in the old naming.
+# (Not pos_neg/neg_pos: the current fallback doesn't move those, and init_layer!
+# reserves no columns for them.)
+is_one_sided(r)  = unstable(r.l₁, r.u₁) != unstable(r.l₂, r.u₂)
+both_unstable(r) = unstable(r.l₁, r.u₁) && unstable(r.l₂, r.u₂)
+unstable(l, u)   = l < 0.0 && 0.0 < u
 ```
+
+With `DEFAULT_PREFERENCE`, "first applicable" reproduces today's phase mapping.
+The only exceptions are degenerate rows where several relaxations apply (e.g.
+`l₂ = u₂ = 0`); either choice is sound.
+
+**Cost.** `filter` allocates a vector per row: 43 µs per layer at 784 rows, about
+0.5–1% of the ∂Z update. That's acceptable, but avoidable:
+
+> **Bitmask idea.** Evaluate `applicable` for every kind and store the result as a
+> `UInt8` bitmask per row (8 kinds fit). `select` receives the mask, and the check
+> `kind in allowed` becomes a single bit test. Measured at 3.9 µs per layer with
+> no allocations (first-applicable-in-order without the full set: 5.3 µs; today's
+> branch-free classification: 0.7 µs).
 
 **Generic radius instead of `narrower_d_based`.** Today, `narrower_d_based`
 restates the radius of every relaxation by hand. Here the radius of a candidate is
@@ -254,15 +296,19 @@ source in the shared generator layout, take the 1-norm, and add `(err[2] − err
 That handles the cancellation between `Zin∂` and `Zin₁` (`‖g_d − α₁ g_z1‖₁`)
 automatically and can never drift out of sync with the table. It requires `Zout₁`
 and `Zout₂` to be computed before choosing (Step 7 does that); they don't depend on
-the choice.
+the choice. This is the only expensive part of choosing (O(generators) per one-sided
+row), and it already exists today.
+
+The single-network transformer uses the same pattern, with only `DEAD`, `ACTIVE`,
+`CROSSING` and no flags.
 
 ## Step 4: From relaxations to coefficient vectors
 
 One broadcast turns the choices into a struct of vectors (`StructArrays.jl`,
-or six plain vectors kept in the layer cache):
+or plain vectors kept in the layer cache):
 
 ```julia
-R = relax.(kinds, rows)                       # StructVector{Relax}
+R = relax.(kinds, rows)                                    # StructVector{Relax}
 gen  = (getindex.(R.err, 2) .- getindex.(R.err, 1)) ./ 2   # new generator per row
 bias = (getindex.(R.err, 2) .+ getindex.(R.err, 1)) ./ 2
 ```
@@ -283,7 +329,8 @@ Generator sizes follow from the chosen kinds; nobody computes them by hand:
 
 That replaces the comments that today connect `init_layer!` (which reserves
 `count(any_neg) + count(neg_any)` extra columns under `ONE_SIDED_DIFF_FALLBACK`)
-and the transformer.
+and the transformer. `select` must respect this budget; it's a resource constraint,
+not a soundness one.
 
 `get_zonotope!` gets a `zero::Bool` keyword. The ∂Z output is requested with
 `zero=false`, because the executor writes every element (Step 6).
@@ -327,7 +374,7 @@ timings include the zeroing `get_zonotope!` does today):
 
 The 50% threshold is from a noisy shared machine; calibrate it on a quiet one.
 
-## Step 7: The assembled transformer
+## Step 7: The assembled transformers
 
 ```julia
 function propagate_layer!(ZoutRefVec, Ls::DiffLayer{ONNXRelu{S1},ONNXRelu{S2},ONNXRelu{S3}},
@@ -351,49 +398,247 @@ function propagate_layer!(ZoutRefVec, Ls::DiffLayer{ONNXRelu{S1},ONNXRelu{S2},ON
 end
 ```
 
-The transformer has no transformer-specific math, no index bookkeeping and no flags
+The single-network transformer becomes: choose `Relu1Kind` per row, `relax`, then
+the executor with a single term `DiagTerm(R.Zin, Zin)`. The `NEW_HEURISTIC`
+influence update moves next to the executor; it only feeds later heuristics and
+isn't soundness-relevant.
+
+Neither transformer has any transformer-specific math, index bookkeeping or flags
 left in it.
 
-## Step 8: Tests
+## Step 8: Export to Isabelle
+
+### What is proven
+
+The export generates, per activation function:
+
+- an Isabelle `datatype` for each kind enum,
+- the definitions of `activation`, `applicable` and `relax`.
+
+There is **no** extracted `choose`: the chooser is untrusted and only ever returns an
+applicable kind (Step 3). The per-table lemmas are:
+
+```isabelle
+lemma relu1_sound: "relu1_applicable K l u ⟹ sound1 relu_activation (relu1_relax K l u) l u"
+lemma relu1_total: "l ≤ u ⟹ ∃K. relu1_applicable K l u"
+
+lemma relu_diff_sound: "relu_diff_applicable K b ⟹ sound relu_activation (relu_diff_relax K b) b"
+lemma relu_diff_total: "∃K. relu_diff_applicable K b"         (* DIFF_INTERVAL *)
+```
+
+Together with the runtime check in `choose`, this gives: **for every row, whatever
+the bounds, the relaxation used is sound.** Totality isn't needed for soundness, but
+without it the theorem would hold vacuously for bounds where no relaxation applies.
+
+### Marking tables: `@relaxation_table`
+
+The macro records the syntax tree of a table under its name and returns the block
+unchanged, so the exported code is exactly the code that runs, and there is no
+runtime cost:
+
+```julia
+const RELAXATION_TABLES = Dict{Symbol,Expr}()
+
+macro relaxation_table(name, block)
+    RELAXATION_TABLES[name] = block
+    return esc(block)
+end
+```
+
+A table block may only contain: `@enum` declarations, `activation`, `applicable`,
+`relax`, helper functions, comments and docstrings. Julia's dispatch on the kind
+enum (`Relu1Kind`, `ReluDiffKind`, later `Sigmoid1Kind`, …) lets every table use the
+same function names. Isabelle names are prefixed by the kind:
+`ReluDiffKind` → `relu_diff_applicable`, `relu_diff_relax`; helper functions get the
+table prefix (`relu_…`).
+
+### Files
+
+| File | Written by | Contents |
+|---|---|---|
+| `Relaxation_Types.thy` | generated, from `fieldnames(Relax)`, `fieldnames(Relax1)`, `fieldnames(RowBounds)` | records, `zero_relax` |
+| `Relaxation_Core.thy` | hand | `sdiv`, `clamp`, `in_bounds`, `sound`, `sound1` |
+| `ReLU_Generated.thy` | generated, from `RELAXATION_TABLES[:ReLU]` | datatypes, `relu_activation`, `relu1_*`, `relu_diff_*` |
+| `ReLU_Proofs.thy` | hand | the four lemmas above |
+
+The generated files are checked into the repository. CI regenerates them and fails
+on any difference, and builds the proofs. If a table changes, its proofs break
+instead of something being silently assumed.
+
+### The hand-written core
+
+```isabelle
+theory Relaxation_Core imports Relaxation_Types begin
+
+definition sdiv :: "real ⇒ real ⇒ real" where
+  "sdiv x y = (if y = 0 then undefined x else x / y)"
+
+definition clamp :: "real ⇒ real ⇒ real ⇒ real" where
+  "clamp x lo hi = min hi (max lo x)"
+
+definition in_bounds :: "row_bounds ⇒ real ⇒ real ⇒ bool" where
+  "in_bounds b z1 z2 ≡ l1 b ≤ z1 ∧ z1 ≤ u1 b ∧ l2 b ≤ z2 ∧ z2 ≤ u2 b
+                     ∧ dl b ≤ z1 - z2 ∧ z1 - z2 ≤ du b"
+
+definition sound1 :: "(real ⇒ real) ⇒ relax1 ⇒ real ⇒ real ⇒ bool" where
+  "sound1 σ R l u ≡ ∀z. l ≤ z ∧ z ≤ u ⟶
+     (let r = σ z - r1_Zin R * z in fst (r1_err R) ≤ r ∧ r ≤ snd (r1_err R))"
+
+definition sound :: "(real ⇒ real) ⇒ relax ⇒ row_bounds ⇒ bool" where
+  "sound σ R b ≡ ∀z1 z2. in_bounds b z1 z2 ⟶
+     (let r = σ z1 - σ z2 - (Zin1 R * z1 + Zout1 R * σ z1 + Zin2 R * z2
+                             + Zout2 R * σ z2 + Zind R * (z1 - z2))
+      in fst (err R) ≤ r ∧ r ≤ snd (err R))"
+end
+```
+
+- **`sdiv` with `undefined x`:** a proof can't use anything about the value of
+  `undefined x`, so a relaxation whose denominator can be zero under its
+  precondition generally can't be proven sound. Plain `undefined` would be one fixed
+  constant, which would allow proving e.g. `sdiv 1 0 = sdiv 2 0`.
+- **`Zout` as `σ z`:** the ∂ row reuses the generators of `Zout₁`, so at the noise
+  point where `Zout₁` equals `σ(z₁)`, its term in the ∂ row has exactly that value.
+  That argument belongs to the generic zonotope lemma below, not to the tables.
+
+### Translation
+
+A plain Julia script (`tools/isabelle_export.jl`) walks the recorded syntax trees.
+It accepts only the constructs below and fails on everything else:
+
+| Julia | Isabelle |
+|---|---|
+| `@enum K A B C` | `datatype k = A \| B \| C` |
+| `if kind == A … elseif kind == B …` (top level of `applicable`/`relax`) | one equation per kind: `"relu_diff_relax A b = …"`; every enum value must be covered |
+| `r.l₁`, `r.∂l` | `l1 b`, `dl b` |
+| `a = e; rest` | `let a = e in rest` |
+| `+ - *`, unary `-`, `< <= == >= >`, `&& \|\| !` | the same operators, ∧ ∨ ¬ |
+| `/` | `sdiv` |
+| `max`, `min`, `clamp`, `activation`, helper functions | functions of the same name (prefixed) |
+| `Relax(Zin₁ = x, err = (a, b))` | `zero_relax⦇Zin1 := x, err := (a, b)⦈` |
+| `Relax1(x, (a, b))` | `⦇r1_Zin = x, r1_err = (a, b)⦈` |
+| Float literals | exact rationals of their Float64 value |
+| anything else, including macro calls such as `@inbounds` | translation error |
+
+Details the translator must get right:
+
+- **Fully parenthesized output.** Operator precedence differs between Julia and
+  Isabelle (e.g. unary minus); emitting every subterm in parentheses avoids that
+  whole class of bugs.
+- **Identifiers.** Subscripts and `∂` are renamed by a fixed, documented map
+  (`l₁` → `l1`, `Zin∂` → `Zind`, `∂l` → `dl`); names reserved in Isabelle
+  (`λ`, …) are renamed (`lam`).
+- **Defaults of the keyword constructor.** The translator checks that
+  `Relax(; …)` really defaults every field to 0, because `zero_relax⦇…⦈` assumes it.
+- **`&&` / `||`** short-circuit in Julia, but the tables are pure, so ∧ / ∨ is
+  equivalent.
+
+Example of generated output, for the single-network table:
+
+```isabelle
+definition relu_activation :: "real ⇒ real" where
+  "relu_activation x = max 0 x"
+
+datatype relu1_kind = DEAD | ACTIVE | CROSSING
+
+fun relu1_applicable :: "relu1_kind ⇒ real ⇒ real ⇒ bool" where
+  "relu1_applicable DEAD l u = (u ≤ 0)"
+| "relu1_applicable ACTIVE l u = (l ≥ 0)"
+| "relu1_applicable CROSSING l u = ((l < 0) ∧ (0 < u))"
+
+fun relu1_relax :: "relu1_kind ⇒ real ⇒ real ⇒ relax1" where
+  "relu1_relax DEAD l u = ⦇r1_Zin = 0, r1_err = (0, 0)⦈"
+| "relu1_relax ACTIVE l u = ⦇r1_Zin = 1, r1_err = (0, 0)⦈"
+| "relu1_relax CROSSING l u =
+     (let lam = sdiv u (u - l) in ⦇r1_Zin = lam, r1_err = (0, ((- lam) * l))⦈)"
+```
+
+### What the proofs do not cover
+
+- **Floating-point rounding.** The proofs are over the reals. NaN and Inf don't
+  exist there; the theorem assumes finite bounds.
+- **Cancelling undefined terms.** If an `undefined` term cancels out (e.g. `a − a`
+  with `a = sdiv 1 0`), the proof goes through with value 0, while Julia computes
+  `Inf − Inf = NaN`. Unlikely in tables like these; accepted as a known gap.
+- **The generic zonotope lemma:** if every concrete point satisfies the per-row
+  relaxation, the zonotope built from it (shared noise symbols, a fresh generator
+  for the error interval) contains the result. It also needs the new generators of
+  Z₁, Z₂ and ∂Z to be distinct noise symbols. Proven once by hand, not extracted.
+- **The executor and allocation:** that the coefficients from `relax` are applied
+  correctly. Covered by tests (Step 9).
+- **The chooser:** only through the runtime check `kind in allowed`.
+- **Redundant guards in the current single-network code** (`clamp` on the slope,
+  `0.5·max(−λl, 0, (1−λ)u)`, `abs(γ)`) are identities over the reals and are
+  dropped from the table. If they protect against rounding, that has to be
+  documented next to the formula, since the proof doesn't cover it.
+
+## Step 9: Tests
+
+### Runtime
 
 1. **Each relaxation is sound under its precondition** (scalar, no zonotopes):
    for random bounds satisfying `applicable(kind, r)`, sample `z₁, z₂` with
    `d = z₁ − z₂` inside the bounds and check
-   `relu(z₁) − relu(z₂) − linear_part ∈ [err[1], err[2]]`.
-   For `COPY_Y1`/`COPY_Y2`, `y` is a relaxed value: sample it from the single
-   ReLU relaxation's interval.
-2. **The chooser only picks applicable relaxations:** random bounds, both flags,
-   assert `applicable(choose(...), cached)`.
-3. **The table covers every case:** `default_kind` returns an applicable kind for
-   every sign pair, and `relax` never hits its error branch.
-4. **Executor coverage:** fill the output with `NaN`, run, assert no `NaN` remains.
-5. **Equivalence with the old transformer** during migration: same inputs, both
+   `σ(z₁) − σ(z₂) − linear_part ∈ [err[1], err[2]]`. Same for the single table.
+   These run without Isabelle and catch most mistakes before a proof is attempted.
+2. **The chooser only returns applicable relaxations:** random bounds, all flag
+   combinations; the `@assert` in `choose` must never fire.
+3. **Executor coverage:** fill the output with `NaN`, run, assert no `NaN` remains.
+4. **Equivalence with the old transformer** during migration: same inputs, both
    flags off/on, compare ∂Z (the benchmark already does this for the default path).
-6. **End-to-end containment:** random concrete inputs through both networks land
+   Expect differences only in degenerate rows (`DIFF_INTERVAL`, ties in the
+   preference order).
+5. **End-to-end containment:** random concrete inputs through both networks land
    inside the output DiffZonotope.
+
+### Translation
+
+1. **Golden files:** one small Julia snippet per whitelisted construct, checked
+   against the expected Isabelle text.
+2. **Rejection tests:** every construct not on the whitelist must fail, including
+   macros (`@inbounds`), loops, mutation, a missing enum branch, and a keyword
+   constructor with non-zero defaults.
+3. **Differential tests:** export the generated functions with Isabelle's code
+   generator (exact rational reals) to SML or Haskell, evaluate them on random
+   bounds, and compare with Julia:
+   - inputs generated as Float64 and converted exactly to rationals,
+   - biased toward boundaries (0, `l = u`, `∂l = ∂u`) so every branch is hit,
+   - `applicable` compared exactly (it only compares against 0),
+   - `relax` compared with a small relative tolerance,
+   - inputs where Julia divides by zero: the code generator can't evaluate
+     `undefined`, so these only check that Julia produces a non-finite value.
+4. **Drift check in CI:** regenerate, compare with the checked-in theories, build
+   the proofs.
+
+Isabelle isn't reachable from the cloud environment used so far, so the
+differential tests and the proof build need a local machine or CI.
 
 ## Migration order
 
-1. Add the tests from Step 8 (1–3) against the table alone. No production code changes.
+1. Add the runtime tests 1–2 against the tables alone. No production code changes.
 2. Add the executor plus its coverage test; use it in the existing ReLU transformer
    (replacing the `updateGenerators*` calls) and check equivalence.
-3. Replace `get_selectors` + inline math with chooser + table.
+3. Replace `get_selectors` + inline math with chooser + tables (diff and single).
 4. Replace `narrower_d_based` with the generic radius.
 5. Move sizing into Step 5 and add `zero=false` to `get_zonotope!`.
-6. Port Dense and AddConst onto the executor (needs a full-matrix term using
+6. Add `@relaxation_table`, the translator and its golden/rejection tests.
+7. Write `Relaxation_Core.thy` and the ReLU proofs; add the differential tests and
+   the CI drift check.
+8. Port Dense and AddConst onto the executor (needs a full-matrix term using
    `mul!(…, 1.0, 1.0)`).
 
-Each step should leave the old and new outputs identical (up to rounding in the
-centers) and be benchmarked against `microbenchmarks/relu_case_table.jl`.
+Each of the steps 2–5 should leave the old and new outputs identical (up to
+rounding in the centers and the degenerate rows above) and be benchmarked against
+`microbenchmarks/relu_case_table.jl`.
 
 ## Open questions
 
 - **`DIFF_BASED` precondition:** the docstring of `narrower_d_based` states the
   difference-based relaxation is sound for all one-sided rows. Is `∂l < ∂u` really
-  its only precondition, or does it rely on more?
+  its only precondition? The Isabelle proof will settle this.
 - **Radius before or after `Zout`:** the generic radius needs `Zout₁`/`Zout₂` rows,
   which changes the current order (today the choice happens before the
-  single-network propagation). That's harmless if the single-network transformers
-  don't depend on the ∂ choice; worth confirming.
-- **Dead-row share in real networks:** measure the phase counts on the MNIST
-  benchmarks to see which executor strategy dominates in practice.
+  single-network propagation). Harmless if the single-network transformers don't
+  depend on the ∂ choice; worth confirming.
+- **Rounding guards** in the single-network ReLU: intentional or not (see Step 8)?
+- **Dead-row share in real networks:** measure on the MNIST benchmarks to see which
+  executor strategy dominates in practice.
