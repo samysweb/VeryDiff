@@ -331,9 +331,14 @@ struct Z
     c::Vector{Float64}
 end
 
-function make_bounds(dim)
+# stable_neg: fraction of rows forced to NEG_NEG (dead in both networks)
+function make_bounds(dim; stable_neg=0.0)
     l₁ = randn(dim); u₁ = l₁ .+ abs.(randn(dim))
     l₂ = randn(dim); u₂ = l₂ .+ abs.(randn(dim))
+    dead = rand(dim) .< stable_neg
+    dead[1:10] .= false
+    u₁[dead] .= .-abs.(randn(count(dead))); l₁[dead] .= u₁[dead] .- abs.(randn(count(dead)))
+    u₂[dead] .= .-abs.(randn(count(dead))); l₂[dead] .= u₂[dead] .- abs.(randn(count(dead)))
     ∂l = randn(dim); ∂u = ∂l .+ abs.(randn(dim))
     ∂l[1:10] .= 0.0; ∂u[1:10] .= 0.0          # a few zero_diff rows
     return (; l₁, u₁, l₂, u₂, ∂l, ∂u)
@@ -417,8 +422,29 @@ function bench()
     nothing
 end
 
+function sweep_stable(; fracs=(0.0, 0.25, 0.5, 0.75, 0.9, 0.97))
+    println("\n-- sweep over fraction of NEG_NEG rows (times include zeroing where needed; min of samples)")
+    println(rpad("NEG_NEG", 9), rpad("current+zero", 14), rpad("loop+zero", 12), rpad("loop(no zero)", 15), rpad("fused", 10), "fused == current")
+    for f in fracs
+        b = make_bounds(DIM; stable_neg=f)
+        inp = make_inputs(DIM, NUM_GENS, b)
+        ph = Vector{Phase}(undef, DIM); C = StructVector{RowCoeffs}(undef, DIM)
+        ref = relu_current!(fresh_out(inp, DIM), inp, b)
+        fu = relu_fused!(garbage_out(inp, DIM), inp, b, ph, C)
+        ok = all(g1 == g2 for (g1, g2) in zip(ref.Gs, fu.Gs)) && maximum(abs.(ref.c .- fu.c)) < 1e-12
+        t_cur  = @belapsed relu_current!(zero_out!(o), $inp, $b) setup=(o = garbage_out($inp, DIM)) evals=1
+        t_loop = @belapsed relu_proposed!(zero_out!(o), $inp, $b, $ph, $C; loop=true) setup=(o = garbage_out($inp, DIM)) evals=1
+        t_lnz  = @belapsed relu_proposed!(o, $inp, $b, $ph, $C; loop=true) setup=(o = fresh_out($inp, DIM)) evals=1
+        t_fus  = @belapsed relu_fused!(o, $inp, $b, $ph, $C) setup=(o = garbage_out($inp, DIM)) evals=1
+        ms(t) = rpad(string(round(t * 1e3; digits=2), " ms"), 12)
+        frac = round(count(==(NEG_NEG), classify_phases!(ph, b)) / DIM; digits=2)
+        println(rpad(string(frac), 9), rpad(ms(t_cur), 14), rpad(ms(t_loop), 12), rpad(ms(t_lnz), 15), rpad(ms(t_fus), 10), ok)
+    end
+end
+
 check_equal()
 bench()
+sweep_stable()
 
 # Usage: needs BenchmarkTools and StructArrays (standalone, does not load VeryDiff):
 #   julia -O3 --project=<env with BenchmarkTools+StructArrays> microbenchmarks/relu_case_table.jl
@@ -437,3 +463,14 @@ bench()
 # proposed classify + coeff kernel:    3.1 μs (0 allocations: 0 bytes)
 #   branchy reference broadcast:       2.3 μs (3 allocations: 42.95 KiB)
 # All variants produce identical ∂Z (fused checked starting from a NaN-filled output).
+#
+# Sweep over the fraction of NEG_NEG rows (min times; zeroing included where the variant needs it).
+# NOTE: on the shared container, repeated runs varied up to ~2x (fused: 2.5–5 ms at any fraction),
+# so only the trends are reliable. Rerun on a quiet machine before deciding.
+# NEG_NEG  current+zero  loop+zero   loop(no zero)  fused
+# 0.06     9.92 ms       7.06 ms     6.08 ms        4.79 ms
+# 0.27     8.81 ms       4.35 ms     2.92 ms        2.75 ms
+# 0.51     7.53 ms       3.38 ms     2.35 ms        2.85 ms
+# 0.78     5.22 ms       2.47 ms     1.62 ms        2.67 ms
+# 0.9      3.26 ms       1.52 ms     0.73 ms        2.52 ms
+# 0.96     1.97 ms       1.07 ms     0.31 ms        2.48 ms
