@@ -224,9 +224,9 @@ function propagate_layer!(
             # Fallback to any_any for all rows that are one-sided under the cached bounds
             # but in any_any under the current bounds.
             fallback = get_selectors(
-                @view bounds₁[:,1], @view bounds₁[:,2],
-                @view bounds₂[:,1], @view bounds₂[:,2],
-                @view ∂bounds[:,1], @view ∂bounds[:,2])[10]
+                (@view bounds₁[:,1]), (@view bounds₁[:,2]),
+                (@view bounds₂[:,1]), (@view bounds₂[:,2]),
+                (@view ∂bounds[:,1]), (@view ∂bounds[:,2]))[10]
         end
         one_sided_diff_fallback!(any_neg, neg_any, any_pos, pos_any, any_any, fallback)
     end

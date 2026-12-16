@@ -41,9 +41,9 @@ function init_layer!(PS :: PropState, diff_layer :: DiffLayer{ONNXRelu{S1}, ONNX
         pos_any,
         any_any
     ) = get_selectors(
-            @view bounds₁[:,1], @view bounds₁[:,2],
-            @view bounds₂[:,1], @view bounds₂[:,2],
-            @view ∂bounds[:,1], @view ∂bounds[:,2])
+            (@view bounds₁[:,1]), (@view bounds₁[:,2]),
+            (@view bounds₂[:,1]), (@view bounds₂[:,2]),
+            (@view ∂bounds[:,1]), (@view ∂bounds[:,2]))
     # Do NOT use counts created above for new_gen₁ / new_gen₂,
     # because these omit dimensions where difference is still zero
     new_gen₁ = count(bounds₁[:,1] .< 0.0 .&& bounds₁[:,2] .> 0.0)
