@@ -5,11 +5,13 @@ mutable struct PropState
     zono_storage :: ZonotopeStorage
     free_generator_id :: Int64
     task_bounds :: TaskBounds
-    function PropState(first :: Bool)
+    exec_depth :: Int64
+    function PropState(first :: Bool, exec_depth :: Int64=-1)
         return new(first,
                     ZonotopeStorage(Vector{Zonotope}()),
                     -1,
-                    TaskBounds()
+                    TaskBounds(),
+                    exec_depth
                     )
     end
 end
@@ -41,40 +43,108 @@ function configure_first_usage!(layer_idx :: Int64, Zs :: Vector{CachedZonotope}
         end
     end
 end
-
-
-function init_zonotope_storage!(PS :: PropState, task :: VerificationTask)
-    var_count = length(task.distance_indices)
+"""
+Setup the generator and index vectors for the zonotope storage
+"""
+function init_zonotope_storage_common()
     z1_generators = Vector{Matrix{Float64}}()
     z1_generator_ids = SortedVector{Int64}()
     z2_generators = Vector{Matrix{Float64}}()
     z2_generator_ids = SortedVector{Int64}()
-    free_generator_id = 2
-    push!(z1_generators, zeros(Float64, size(task.middle,1), length(task.distance_indices)))
-    push!(z1_generator_ids, 1)
-    z1_center = zeros(Float64, size(task.middle,1))
-    push!(z2_generators, zeros(Float64, size(task.middle,1), length(task.distance_indices)))
-    push!(z2_generator_ids, 1)
-    z2_center = zeros(Float64, size(task.middle,1))
     diff_generators = Vector{Matrix{Float64}}()
     diff_generator_ids = SortedVector{Int64}()
-    zd_center = zeros(Float64, size(task.middle,1))
-    if !isnothing(task.distance1_secondary)
-        push!(z1_generators,zeros(Float64, size(task.middle,1), size(task.distance1_secondary,1)))
-        push!(z1_generator_ids, 2)
-        push!(diff_generators, zeros(Float64, size(task.middle,1), size(task.distance1_secondary,1)))
-        push!(diff_generator_ids, 2)
-        free_generator_id += 1
-        var_count += size(task.distance1_secondary,1)
+    return z1_generators, z1_generator_ids, z2_generators, z2_generator_ids, diff_generators, diff_generator_ids
+end
+
+"""
+Given an equivalence input:
+    Sets up the generator and index vectors for the zonotope storage, and returns the allocated center vector.
+"""
+function setup_one_zonotope!(
+    generators :: Vector{Matrix{Float64}},
+    generator_ids :: SortedVector{Int64},
+    id :: Int64,
+    input :: EquivalenceInput;
+    alloc_center :: Bool=true)
+    push!(generators, zeros(Float64, size(input.middle,1), length(input.distance_indices))) 
+    push!(generator_ids, id)
+    if alloc_center
+        c = zeros(Float64, size(input.middle,1))
+    else
+        c = nothing
     end
-    if !isnothing(task.distance2_secondary)
-        push!(z2_generators, zeros(Float64, size(task.middle,1), size(task.distance2_secondary,1)))
-        push!(z2_generator_ids, 3)
-        push!(diff_generators, zeros(Float64, size(task.middle,1), size(task.distance2_secondary,1)))
-        push!(diff_generator_ids, 3)
-        free_generator_id += 1
-        var_count += size(task.distance2_secondary,1)
+    return c
+end
+
+function init_zonotope_storage!(PS :: PropState, input :: EquivalenceInput)
+    var_count = length(input.distance_indices)
+    free_generator_id = 2
+    # Setup generator blocks and their IDs for both Z₁ and Z₂
+    z1_generators,
+    z1_generator_ids,
+    z2_generators,
+    z2_generator_ids,
+    diff_generators,
+    diff_generator_ids = init_zonotope_storage_common()
+
+    z1_center = setup_one_zonotope!(z1_generators, z1_generator_ids, 1, input)
+    z2_center = setup_one_zonotope!(z2_generators, z2_generator_ids, 1, input)
+    zd_center = zeros(Float64, size(input.middle,1))
+
+
+    influence1 = nothing
+    influence2 = nothing
+    if VeryDiff.NEW_HEURISTIC[]
+        influence1 = Vector{Matrix{Float64}}()
+        influence2 = Vector{Matrix{Float64}}()
+        # The influence matrices have shape <total epsilon dimension> x <number of generators in zonotope>
+        push!(influence1, Matrix(1.0I, var_count, size(z1_generators[1],2)))
+        push!(influence2, Matrix(1.0I, var_count, size(z2_generators[1],2)))
     end
+    push!(PS.zono_storage.zonotopes,
+        CachedZonotope(
+            DiffZonotope(
+                Zonotope(z1_generators, z1_center, influence1, z1_generator_ids, nothing),
+                Zonotope(z2_generators, z2_center, influence2, z2_generator_ids, nothing),
+                Zonotope(diff_generators, zd_center, nothing, diff_generator_ids, nothing)
+            ),
+            0, # First usage is the input layer itself => Noone is allowed to take over owned generators
+        )
+    )
+    PS.zono_storage.zonotopes[1].zonotope = PS.zono_storage.zonotopes[1].zonotope_proto
+    PS.free_generator_id = free_generator_id
+end
+
+function init_zonotope_storage!(PS :: PropState, input :: RobustnessInput)
+    var_count = length(input.distance_indices)
+    free_generator_id = 4
+    # Setup generator blocks and their IDs for both Z₁ and Z₂
+    z1_generators,
+    z1_generator_ids,
+    z2_generators,
+    z2_generator_ids,
+    diff_generators,
+    diff_generator_ids = init_zonotope_storage_common()
+
+    z1_center = setup_one_zonotope!(z1_generators, z1_generator_ids, 1, input.primary_input)
+    z2_center = setup_one_zonotope!(z2_generators, z2_generator_ids, 1, input.primary_input)
+    
+    setup_one_zonotope!(
+        z1_generators, z1_generator_ids, 2,
+        input.secondary1_input; alloc_center=false)
+    var_count += size(input.secondary1_input.distance,1)
+    setup_one_zonotope!(
+        z2_generators, z2_generator_ids, 3,
+        input.secondary2_input; alloc_center=false)
+    var_count += size(input.secondary2_input.distance,1)
+
+    zd_center = setup_one_zonotope!(
+        diff_generators, diff_generator_ids, 2,
+        input.secondary1_input)
+    setup_one_zonotope!(
+        diff_generators, diff_generator_ids, 3,
+        input.secondary2_input; alloc_center=false)
+
     influence1 = nothing
     influence2 = nothing
     if VeryDiff.NEW_HEURISTIC[]
@@ -83,29 +153,17 @@ function init_zonotope_storage!(PS :: PropState, task :: VerificationTask)
         push!(influence1, Matrix(1.0I, var_count, size(z1_generators[1],2)))
         push!(influence2, Matrix(1.0I, var_count, size(z2_generators[1],2)))
         offset = size(z1_generators[1],2)
-        avg_gen1_1 = mean(abs.(task.distance))
-        if !isnothing(task.distance1_secondary)
-            avg_gen1_2 = mean(abs.(task.distance1_secondary))
-            push!(influence1, zeros(var_count, size(z1_generators[2],2)))
-            for i in 1:size(z1_generators[2],2)
-                # TODO(steuber):
-                # This used to be (avg_gen1_1/avg_gen1_2)^2
-                # It seems to me when (avg_gen1_1/avg_gen1_2)^2 is necessary
-                # then --only-split-diff also works
-                # On the other hand this might be harmful in other cases?
-                # There is also no good reason for the square anymore
-                # (this used to be an artifact of duplicated scaling)
-                influence1[2][i+offset,i] = (avg_gen1_1/avg_gen1_2)
-            end
+        avg_gen1_1 = mean(abs.(input.primary_input.distance))
+        avg_gen1_2 = mean(abs.(input.secondary1_input.distance))
+        push!(influence1, zeros(var_count, size(z1_generators[2],2)))
+        for i in 1:size(z1_generators[2],2)
+            influence1[2][i+offset,i] = (avg_gen1_1/avg_gen1_2)
         end
-        if !isnothing(task.distance2_secondary)
-            avg_gen2_2 = mean(abs.(task.distance2_secondary))
-            offset += size(z1_generators[2],2)
-            push!(influence2, zeros(var_count, size(z2_generators[2],2)))
-            for i in 1:size(z2_generators[2],2)
-                # TODO(steuber): Same as above: Used to be (avg_gen1_1/avg_gen2_2)^2
-                influence2[2][i+offset,i] = (avg_gen1_1/avg_gen2_2)
-            end
+        avg_gen2_2 = mean(abs.(input.secondary2_input.distance))
+        offset += size(z1_generators[2],2)
+        push!(influence2, zeros(var_count, size(z2_generators[2],2)))
+        for i in 1:size(z2_generators[2],2)
+            influence2[2][i+offset,i] = (avg_gen1_1/avg_gen2_2)
         end
     end
     push!(PS.zono_storage.zonotopes,
@@ -122,64 +180,60 @@ function init_zonotope_storage!(PS :: PropState, task :: VerificationTask)
     PS.free_generator_id = free_generator_id
 end
 
-function prepare_prop_state!(PS :: PropState, task :: VerificationTask)
-    if length(PS.zono_storage.zonotopes) == 0
-        @assert isone(task.work_share) "Zonotope storage must be initialized by the main task"
-        init_zonotope_storage!(PS, task)
-    end
-    @assert length(PS.zono_storage.zonotopes) > 0 "Zonotope storage should have been initialized"
-    Zin = PS.zono_storage.zonotopes[1].zonotope
-    # Fill in generators and centers
+function prepare_input_zono(Zin :: DiffZonotope, input :: EquivalenceInput)# Fill in generators and centers
     generator1_common = Zin.Z₁.Gs[1]
     generator1_common .= 0.0
     generator2_common = Zin.Z₂.Gs[1]
     generator2_common .= 0.0
     #@inbounds 
-    for (i, idx) in enumerate(task.distance_indices)
-        generator1_common[idx,i] = task.distance[i]
-        generator2_common[idx,i] = task.distance[i]
+    for (i, idx) in enumerate(input.distance_indices)
+        generator1_common[idx,i] = input.distance[i]
+        generator2_common[idx,i] = input.distance[i]
     end
-    if !isnothing(task.distance1_secondary)
-        generator1_secondary = Zin.Z₁.Gs[2]
-        generator1_secondary .= 0.0
-        generator1_diff = Zin.∂Z.Gs[1]
-        generator1_diff .= 0.0
-        #@inbounds
-        for (i, dist) in enumerate(task.distance1_secondary)
-            generator1_secondary[i,i] = dist
-            generator1_diff[i,i] = dist
-        end
-    end
-    if !isnothing(task.distance2_secondary)
-        generator2_secondary = Zin.Z₂.Gs[2]
-        generator2_secondary .= 0.0
-        generator2_diff = Zin.∂Z.Gs[2]
-        generator2_diff .= 0.0
-        #@inbounds 
-        for (i, dist) in enumerate(task.distance2_secondary)
-            generator2_secondary[i,i] = dist
-            generator2_diff[i,i] = -dist
-        end
-    end
-    Zin.Z₁.c .= task.middle
-    if !isnothing(task.distance1_secondary)
-        Zin.Z₁.c .+= task.middle1_secondary
-    end
-    Zin.Z₂.c .= task.middle
-    if !isnothing(task.distance2_secondary)
-        Zin.Z₂.c .+= task.middle2_secondary
-    end
+
+    Zin.Z₁.c .= input.middle
+    Zin.Z₂.c .= input.middle
     Zin.∂Z.c .= 0.0
-    if !isnothing(task.distance1_secondary)
-        Zin.∂Z.c .+= task.middle1_secondary
+end
+
+function prepare_input_zono(Zin :: DiffZonotope, input :: RobustnessInput)# Fill in generators and centers
+    prepare_input_zono(Zin, input.primary_input)
+
+    generator1_secondary = Zin.Z₁.Gs[2]
+    generator1_secondary .= 0.0
+    generator1_diff = Zin.∂Z.Gs[1]
+    generator1_diff .= 0.0
+    
+    for (i, idx) in enumerate(input.secondary1_input.distance_indices)
+        generator1_secondary[idx,i] = input.secondary1_input.distance[i]
+        generator1_diff[idx,i] = input.secondary1_input.distance[i]
     end
-    if !isnothing(task.distance2_secondary)
-        Zin.∂Z.c .-= task.middle2_secondary
+
+    generator2_secondary = Zin.Z₂.Gs[2]
+    generator2_secondary .= 0.0
+    generator2_diff = Zin.∂Z.Gs[2]
+    generator2_diff .= 0.0
+    
+    for (i, idx) in enumerate(input.secondary2_input.distance_indices)
+        generator2_secondary[idx,i] = input.secondary2_input.distance[i]
+        generator2_diff[idx,i] = -input.secondary2_input.distance[i]
     end
-    # @debug "Initialized Zonotopes:"
-    # @debug "Z₁: $(Zin.Z₁)"
-    # @debug "Z₂: $(Zin.Z₂)"
-    # @debug "∂Z: $(Zin.∂Z)"
+
+    Zin.Z₁.c .+= input.secondary1_input.middle
+    Zin.Z₂.c .+= input.secondary2_input.middle
+
+    Zin.∂Z.c .+= input.secondary1_input.middle
+    Zin.∂Z.c .-= input.secondary2_input.middle
+end
+
+function prepare_prop_state!(PS :: PropState, task :: VerificationTask)
+    if length(PS.zono_storage.zonotopes) == 0
+        @assert isone(task.work_share) "Zonotope storage must be initialized by the main task"
+        init_zonotope_storage!(PS, task.input_definition)
+    end
+    @assert length(PS.zono_storage.zonotopes) > 0 "Zonotope storage should have been initialized"
+    Zin = PS.zono_storage.zonotopes[1].zonotope
+    prepare_input_zono(Zin, task.input_definition)
     PS.task_bounds = task.task_bounds
 end
 

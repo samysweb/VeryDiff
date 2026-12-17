@@ -14,12 +14,10 @@ using ..Definitions
 using ..Debugger
 
 include("Util.jl")
-include("Init.jl")
-include("Single_Transformers.jl")
-include("Diff_Transformers.jl")
+include("Operators/Main.jl")
 include("BoundRows.jl")
 include("Network.jl")
 
-export propagate!
+export propagate!, PropagationInfeasibleException
 
 end

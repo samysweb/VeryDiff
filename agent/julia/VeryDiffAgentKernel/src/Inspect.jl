@@ -186,10 +186,16 @@ function relaxation_columns(S::Session, res::PropResult)
         L = layer_by_idx(S, k)
         bc = res.cache.bounds_cache[k]
         Zo = res.ps.zono_storage.zonotopes[get_outputs(L)[1]].zonotope
-        sel = collect(get_selectors([bc.lower₁ bc.upper₁], [bc.lower₂ bc.upper₂], [bc.∂lower bc.∂upper]))
+        sel = collect(get_selectors(bc.lower₁, bc.upper₁, bc.lower₂, bc.upper₂, bc.∂lower, bc.∂upper))
         if S.fallback
             Zi = res.ps.zono_storage.zonotopes[get_inputs(L)[1]].zonotope
-            fresh = get_selectors(zono_bounds(Zi.Z₁), zono_bounds(Zi.Z₂), zono_bounds(Zi.∂Z))[10]
+            bound₁ = zono_bounds(Zi.Z₁)
+            bound₂ = zono_bounds(Zi.Z₂)
+            ∂bound = zono_bounds(Zi.∂Z)
+            fresh = get_selectors(
+                @view bound₁[:,1], @view bound₁[:,2],
+                @view bound₂[:,1], @view bound₂[:,2],
+                @view ∂bound[:,1], @view ∂bound[:,2])[10]
             VeryDiff.Transformers.one_sided_diff_fallback!(sel[6], sel[7], sel[8], sel[9], sel[10], fresh)
         end
         rows = Dict("z1" => findall((bc.lower₁ .< 0) .& (bc.upper₁ .> 0)),
@@ -282,7 +288,13 @@ function inspect_layer(S::Session, id::Int, layer_idx::Int; which::AbstractStrin
     if L.layer1 isa ONNXRelu
         bi = zono_bounds(pick_zono(Zi, which))
         d["input_bounds"] = summarize_bounds(bi[:, 1], bi[:, 2]; neurons=neurons, limit=limit, topk=topk)
-        sel = get_selectors(zono_bounds(Zi.Z₁), zono_bounds(Zi.Z₂), zono_bounds(Zi.∂Z))
+        bound₁ = zono_bounds(Zi.Z₁)
+        bound₂ = zono_bounds(Zi.Z₂)
+        ∂bound = zono_bounds(Zi.∂Z)
+        sel = get_selectors(
+            @view bound₁[:,1], @view bound₁[:,2],
+            @view bound₂[:,1], @view bound₂[:,2],
+            @view ∂bound[:,1], @view ∂bound[:,2])
         names = ("zero_diff", "neg_neg", "neg_pos", "pos_neg", "pos_pos", "any_neg", "neg_any", "any_pos", "pos_any", "any_any")
         d["selector_counts"] = Dict(nm => count(s) for (nm, s) in zip(names, sel))
         b1 = zono_bounds(Zi.Z₁); b2 = zono_bounds(Zi.Z₂)

@@ -5,7 +5,11 @@ function propagate!(N :: GeminiNetwork, P :: PropState)
     end
     K = VeryDiff.BOUND_ROWS[]
     bound_rows = BoundRow[]
-    for diff_layer in get_layers(N)
+    for (layer_count, diff_layer) in enumerate(get_layers(N))
+        if P.exec_depth != -1 && layer_count > P.exec_depth
+            @debug "Reached execution depth limit $(P.exec_depth). Stopping propagation."
+            break
+        end
         # @debug "Propagating layer: $(typeof(diff_layer))"
         input_positions = get_inputs(diff_layer)
         output_positions = get_outputs(diff_layer)
@@ -32,9 +36,23 @@ function propagate!(N :: GeminiNetwork, P :: PropState)
         # @debug "Processing DiffLayer at index $(diff_layer.layer_idx) with bounds cache initialized=$(bounds_cache.initialized)"
         is_relu = K > 0 && diff_layer.layer1 isa ONNXRelu
         # Bound rows of earlier ReLU layers tighten this layer's cache before the transformer uses it.
-        is_relu && dual_tighten!(bounds_cache, input_zonotopes[1], bound_rows)
+        feasible = true
+        if is_relu
+            feasible = dual_tighten!(bounds_cache, input_zonotopes[1], bound_rows)
+            is_infeasible = infeasible_rows(bound_rows)
+            if !isnothing(is_infeasible)
+                # TODO: Check LP-based re-check for infeasibility?
+                feasible = false
+                @debug "Layer $(diff_layer.layer_idx) infeasible due to bound rows: $is_infeasible"
+            end
+        end
+        if !feasible
+            throw(PropagationInfeasibleException())
+        end
         propagate_layer!(outputs, diff_layer, input_zonotopes; bounds_cache=bounds_cache)
-        is_relu && collect_bound_rows!(bound_rows, bounds_cache, input_zonotopes[1], K, VeryDiff.BOUND_ROWS_RTOL[])
+        if is_relu
+            collect_bound_rows!(bound_rows, bounds_cache, input_zonotopes[1], K, VeryDiff.BOUND_ROWS_RTOL[])
+        end
         #@debug "Layer $(diff_layer.layer_idx) output Zonotope ∂Z bounds: $(zono_bounds(output_zonotope_ref.zonotope.∂Z)[1:5,:])"
         #@debug "Layer $(diff_layer.layer_idx) output Zonotope Z₁ bounds: $(zono_bounds(output_zonotope_ref.zonotope.Z₁)[1:5,:])"
     end

@@ -30,16 +30,24 @@ function verify_network(
             throw(ErrorException("Initial epsilon too large for given bounds!"))
         end
         distance .-= (init_eps/2)
-        distance1_secondary = fill(init_eps/2, input_dim)
-        distance2_secondary = fill(init_eps/2, input_dim)
-        mid1_secondary = zeros(Float64, input_dim)
-        mid2_secondary = zeros(Float64, input_dim)
     else
         println("Differential Zonotope initialized with zero perturbation.")
-        distance1_secondary = nothing
-        distance2_secondary = nothing
-        mid1_secondary = nothing
-        mid2_secondary = nothing
+    end
+    input_description = EquivalenceInput(mid, distance, non_zero_indices)
+    if init_eps > 0.0
+        input_description = RobustnessInput(
+            input_description,
+            EquivalenceInput(
+                zeros(Float64, input_dim),
+                fill(init_eps/2, input_dim),
+                collect(1:input_dim)
+            ),
+            EquivalenceInput(
+                zeros(Float64, input_dim),
+                fill(init_eps/2, input_dim),
+                collect(1:input_dim)
+            )
+        )
     end
 
     N = GeminiNetwork(N1,N2)
@@ -102,7 +110,7 @@ function worker_function(work_queue, threadid, N,N1,N2,property_check, split_heu
 end
 function worker_function_internal(work_queue, threadid, N,N1,N2,num_threads, property_check, split_heuristic;timeout=Inf)
     starttime = time_ns()
-    prop_state = PropState(true)
+    prop_state = PropState(true, -1)
     k = 0
     total_zonos=0
     generated_zonos = 0
@@ -121,18 +129,30 @@ function worker_function_internal(work_queue, threadid, N,N1,N2,num_threads, pro
         end
         total_zonos+=1
         Zin = prop_state.zono_storage.zonotopes[1].zonotope
-        prop_state = propagate!(N,prop_state)
-        Zout = prop_state.zono_storage.zonotopes[end].zonotope
-        if first
-            println("Zono Bounds:")
-            bounds = zono_bounds(Zout.∂Z)
-            println(bounds[:,1])
-            println(bounds[:,2])
-            first=false
+        feasible = true
+        try
+            prop_state = propagate!(N,prop_state)
+        catch e
+            if e isa PropagationInfeasibleException
+                # This branch is infeasible, so we can skip it and continue with the next task.
+                feasible = false
+            else
+                rethrow(e)
+            end
         end
-        prop_satisfied, cex, heuristics_info, verification_status, distance_bound = property_check(N1, N2, Zin, Zout, verification_task.verification_status)
+        if feasible
+            Zout = prop_state.zono_storage.zonotopes[end].zonotope
+            if first
+                println("Zono Bounds:")
+                bounds = zono_bounds(Zout.∂Z)
+                println(bounds[:,1])
+                println(bounds[:,2])
+                first=false
+            end
+            prop_satisfied, cex, heuristics_info, verification_status, distance_bound = property_check(N1, N2, Zin, Zout, verification_task.verification_status)
+        end
         global FIRST_ROUND[] = false
-        if !prop_satisfied
+        if feasible && !prop_satisfied
             if !isnothing(cex)
                 @assert all(zono_bounds(Zin.Z₁)[:,1] .<= cex[1] .&& cex[1] .<= zono_bounds(Zin.Z₁)[:,2])
                 println("\nFound counterexample: $(cex)")
@@ -181,6 +201,7 @@ function worker_function_internal(work_queue, threadid, N,N1,N2,num_threads, pro
 end
 
 function split_zono(distance_d, verification_task :: VerificationTask, verification_status, distance_bound)
+    # TODO: Rework splitting for new AbstractInput
     # TODO(steuber): Make split prettier?
     work_share_new = verification_task.work_share / 2.0
     if distance_d <= size(verification_task.distance_indices,1)

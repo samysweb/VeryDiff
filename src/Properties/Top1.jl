@@ -273,9 +273,16 @@ function get_top1_property(;delta=zero(Float64),naive=false)
     end
 end
 
+function get_distance_indices(input :: EquivalenceInput)
+    return input.distance_indices
+end
+function get_distance_indices(input :: RobustnessInput)
+    return input.primary_input.distance_indices
+end
+
 function top1_configure_split_heuristic(mode)
     return (Zin,Zout,_heuristics_info,verification_task) -> begin
-        distance_indices = verification_task.distance_indices
+        distance_indices = get_distance_indices(verification_task.input_definition)
         if VeryDiff.NEW_HEURISTIC[]
             diff_weights = zeros(size(Zin.Z₁.influence[1],1))
             for (g1,inf1) in zip(Zout.Z₁.Gs,Zout.Z₁.influence)

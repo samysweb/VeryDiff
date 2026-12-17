@@ -5,59 +5,44 @@ struct TaskBounds
     end
 end
 
-struct VerificationTask
+abstract type AbstractInput end
+
+struct EquivalenceInput <: AbstractInput
     middle :: Vector{Float64}
     distance :: Vector{Float64}
     distance_indices :: Vector{Int}
-    distance1_secondary :: Union{Nothing, Vector{Float64}}
-    middle1_secondary :: Union{Nothing, Vector{Float64}}
-    distance2_secondary :: Union{Nothing, Vector{Float64}}
-    middle2_secondary :: Union{Nothing, Vector{Float64}}
+end
+
+struct RobustnessInput <: AbstractInput
+    primary_input :: EquivalenceInput
+    secondary1_input :: EquivalenceInput
+    secondary2_input :: EquivalenceInput
+end
+
+
+struct VerificationTask
+    input_definition :: AbstractInput
     verification_status
     distance_bound :: Float64
     work_share :: Float64
     task_bounds :: TaskBounds
-    function VerificationTask(middle :: Vector{Float64},
-                              distance :: Vector{Float64},
-                              distance_indices :: Vector{Int},
-                              distance1_secondary :: Union{Nothing, Vector{Float64}},
-                              middle1_secondary :: Union{Nothing, Vector{Float64}},
-                              distance2_secondary :: Union{Nothing, Vector{Float64}},
-                              middle2_secondary :: Union{Nothing, Vector{Float64}},
+    function VerificationTask(input_definition :: AbstractInput,
                               verification_status,
                               distance_bound :: Float64,
                               work_share :: Float64)
-        return new(middle,
-                    distance,
-                    distance_indices,
-                    distance1_secondary,
-                    middle1_secondary,
-                    distance2_secondary,
-                    middle2_secondary,
+        return new(input_definition,
                     verification_status,
                     distance_bound,
                     work_share,
                     TaskBounds()
                 )
     end
-    function VerificationTask(middle :: Vector{Float64},
-                              distance :: Vector{Float64},
-                              distance_indices :: Vector{Int},
-                              distance1_secondary :: Union{Nothing, Vector{Float64}},
-                              middle1_secondary :: Union{Nothing, Vector{Float64}},
-                              distance2_secondary :: Union{Nothing, Vector{Float64}},
-                              middle2_secondary :: Union{Nothing, Vector{Float64}},
+    function VerificationTask(input_definition :: AbstractInput,
                               verification_status,
                               distance_bound :: Float64,
                               work_share :: Float64,
                               task_bounds :: TaskBounds)
-        return new(middle,
-                    distance,
-                    distance_indices,
-                    distance1_secondary,
-                    middle1_secondary,
-                    distance2_secondary,
-                    middle2_secondary,
+        return new(input_definition,
                     verification_status,
                     distance_bound,
                     work_share,
