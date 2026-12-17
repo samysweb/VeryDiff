@@ -1,9 +1,8 @@
-# TODO: Read every line
 # Bound rows: linear constraints on the shared noise symbols, collected during one propagation.
 #
-# All zonotopes of one propagation are affine functions of the same noise symbols ε ∈ [-1, 1]^m. Generator blocks
-# have ids, and a block only gets new columns, so column c of block b is the same symbol at every layer. For each
-# concrete input there is one ε that reproduces the values of all layers at the same time (the witness).
+# All zonotopes of one propagation are affine functions of the same noise symbols ε ∈ [-1, 1]^m. 
+# Generator blocks have ids, and a block only gets new columns, so column c of block b is the same symbol at every layer.
+# For each concrete input there is one ε that reproduces the values of all layers at the same time (the witness).
 #
 # A cached bound of a ReLU input is sound for every concrete input. Thus, if z_j = c + g·ε is the zonotope row of
 # that ReLU input and u_j is its cached upper bound, then c + g·ε ≤ u_j holds at the witness of every concrete
